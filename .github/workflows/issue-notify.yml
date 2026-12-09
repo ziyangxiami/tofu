@@ -1,0 +1,132 @@
+name: Issue Notification
+
+on:
+  issues:
+    types: [opened, reopened]
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      test_title:
+        description: Optional test notification title
+        required: false
+        default: 'Test Issue Notification'
+
+permissions:
+  contents: read
+
+jobs:
+  notify:
+    if: github.event_name == 'workflow_dispatch' || github.actor != 'ziyangxiami'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send issue notification
+        env:
+          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
+          FEISHU_WEBHOOK_SECRET: ${{ secrets.FEISHU_WEBHOOK_SECRET }}
+          BARK_URL: ${{ secrets.BARK_URL }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
+          REPO_NAME: ${{ github.repository }}
+          ACTOR: ${{ github.actor }}
+          ISSUE_NUMBER: ${{ github.event.issue.number || '0' }}
+          ISSUE_TITLE: ${{ github.event.issue.title || github.event.inputs.test_title || 'Test Issue Notification' }}
+          ISSUE_URL: ${{ github.event.comment.html_url || github.event.issue.html_url || format('https://github.com/{0}/issues', github.repository) }}
+          BODY_TEXT: ${{ github.event.comment.body || github.event.issue.body || 'Manual workflow_dispatch test notification.' }}
+        run: |
+          python3 - <<'PY'
+          import base64
+          import hashlib
+          import hmac
+          import json
+          import os
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          feishu_url = os.environ.get('FEISHU_WEBHOOK_URL', '').strip()
+          feishu_secret = os.environ.get('FEISHU_WEBHOOK_SECRET', '').strip()
+          bark_url = os.environ.get('BARK_URL', '').strip()
+          summary_path = os.environ.get('GITHUB_STEP_SUMMARY', '').strip()
+
+          def write_summary(text):
+              if summary_path:
+                  with open(summary_path, 'a', encoding='utf-8') as fh:
+                      fh.write(text + '\n')
+
+          if not feishu_url and not bark_url:
+              msg = (
+                  'Issue Notification skipped: neither FEISHU_WEBHOOK_URL nor BARK_URL '
+                  'secret is configured in repository Settings -> Secrets and variables -> Actions.'
+              )
+              print(msg)
+              write_summary(msg)
+              raise SystemExit(0)
+
+          event_name = os.environ.get('EVENT_NAME', 'issues')
+          action = os.environ.get('EVENT_ACTION', '')
+          repo = os.environ.get('REPO_NAME', '')
+          actor = os.environ.get('ACTOR', 'unknown')
+          number = os.environ.get('ISSUE_NUMBER', '0')
+          title = os.environ.get('ISSUE_TITLE', '').strip() or '(no title)'
+          url = os.environ.get('ISSUE_URL', '')
+          raw_body = (os.environ.get('BODY_TEXT') or '').strip()
+          preview = raw_body[:400] + ('...' if len(raw_body) > 400 else '')
+          kind = '新评论' if event_name == 'issue_comment' else f'Issue ({action or event_name})'
+
+          if feishu_url:
+              card_title = f'[{repo}] {kind} #{number}: {title}'
+              payload = {
+                  'msg_type': 'interactive',
+                  'card': {
+                      'header': {
+                          'template': 'blue' if event_name == 'issue_comment' else 'orange',
+                          'title': {'tag': 'plain_text', 'content': card_title[:120]},
+                      },
+                      'elements': [
+                          {
+                              'tag': 'markdown',
+                              'content': f'**仓库**：{repo}\n**触发者**：@{actor}\n**内容预览**：\n{preview or "(无正文)"}',
+                          },
+                          {
+                              'tag': 'action',
+                              'actions': [
+                                  {
+                                      'tag': 'button',
+                                      'text': {'tag': 'plain_text', 'content': '前往 GitHub 查看'},
+                                      'type': 'primary',
+                                      'url': url,
+                                  }
+                              ],
+                          },
+                      ],
+                  },
+              }
+              if feishu_secret:
+                  ts = str(int(time.time()))
+                  sign_str = f'{ts}\n{feishu_secret}'.encode('utf-8')
+                  hmac_code = hmac.new(sign_str, digestmod=hashlib.sha256).digest()
+                  payload['timestamp'] = ts
+                  payload['sign'] = base64.b64encode(hmac_code).decode('utf-8')
+
+              req = urllib.request.Request(
+                  feishu_url,
+                  data=json.dumps(payload).encode('utf-8'),
+                  headers={'Content-Type': 'application/json; charset=utf-8'},
+                  method='POST',
+              )
+              with urllib.request.urlopen(req, timeout=15) as resp:
+                  resp_body = resp.read().decode('utf-8', errors='replace')
+                  print('Feishu response:', resp.status, resp_body)
+                  data = json.loads(resp_body)
+                  if data.get('code', 0) != 0 and data.get('StatusCode', 0) != 0:
+                      raise SystemExit(f'Feishu webhook returned error: {resp_body}')
+
+          if bark_url:
+              bark_title = urllib.parse.quote(f'[{repo}] #{number} {title}'[:100])
+              bark_body = urllib.parse.quote(f'@{actor}: {preview[:160]}')
+              target = bark_url.rstrip('/') + f'/{bark_title}/{bark_body}?url=' + urllib.parse.quote(url, safe='')
+              with urllib.request.urlopen(target, timeout=15) as resp:
+                  print('Bark response:', resp.status, resp.read().decode('utf-8', errors='replace'))
+          PY

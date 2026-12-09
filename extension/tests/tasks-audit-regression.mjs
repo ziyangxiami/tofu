@@ -162,6 +162,82 @@ await check('status: malformed data and repeated pages fail explicitly', async (
     });
     await assert.rejects(() => second.task.run(), /分页.*重复|分页未前进/);
 });
+await check('status: falls back to web pages when mobile API truncates at page 1 and reports honest count', async () => {
+    const parser = await load('services/html_parser.js');
+    const parse = parser.namespace.default;
+    const warnings = [];
+    const checkpoints = [];
+    const apiStatuses = Array.from({length: 10}, (_, i) => ({
+        status: {id: String(200 - i), text: `api-${200 - i}`, author: {name: 'Alice', uid: 'alice'}, from_api: true},
+    }));
+    const webPage1 = `
+      <div class="stream-items">
+        <div class="status-item" data-sid="200"><div class="hd"><a href="https://www.douban.com/people/alice/">Alice</a></div><div class="status-saying"><blockquote><p>web-overwrite-blocked</p></blockquote></div></div>
+        <div class="status-item" data-sid="190"><div class="hd"><a href="https://www.douban.com/people/alice/">Alice</a></div><div class="status-saying"><blockquote><p>page1-old</p></blockquote></div></div>
+      </div>
+      <div class="paginator"><span class="next"><a href="?p=2">后页</a></span></div>
+    `;
+    const webPage2 = `
+      <div class="stream-items">
+        <div class="status-item" data-sid="189">
+          <div class="hd"><a href="https://www.douban.com/people/alice/">Alice</a></div>
+          <div class="status-saying"><blockquote><p>outer reshare</p></blockquote></div>
+          <div class="status-item" data-sid="99">
+            <div class="hd"><a href="https://www.douban.com/people/bob/">Bob</a></div>
+            <div class="status-saying"><blockquote><p>inner original</p></blockquote></div>
+          </div>
+          <div class="actions"><span class="created_at" title="2026-11-01 10:00:00">11月1日</span></div>
+        </div>
+      </div>
+    `;
+    const {task, db} = await setup('status', async url => {
+        if (url.includes('/rexxar/')) {
+            const maxId = new URL(url).searchParams.get('max_id');
+            return json({items: maxId === '' ? apiStatuses : []});
+        }
+        if (url.includes('?p=1')) return html(webPage1);
+        if (url.includes('?p=2')) return html(webPage2);
+        return html('');
+    }, storage(), {id: 1, uid: 'alice', statuses_count: 13});
+    task.parseHTML = parse;
+    task.logger = {debug() {}, warning: m => warnings.push(m), error() {}};
+    task.saveCheckpoint = async () => checkpoints.push(clone(task.checkpoint));
+    await task.run();
+    assert.equal(db.status.rows.size, 12);
+    assert.equal((await db.status.get(200)).status.from_api, true, 'API status must not be overwritten by web');
+    assert.equal(await db.status.get(99), undefined, 'nested reshared status-item must not be saved as top-level row');
+    const reshare = await db.status.get(189);
+    assert.equal(reshare.status.text, 'outer reshare');
+    assert.equal(reshare.status.reshared_status.id, '99');
+    assert.equal(reshare.status.reshared_status.text, 'inner original');
+    assert.equal(task.total, 13);
+    assert.equal(task.completion, 12);
+    assert.equal(task.checkpoint, null);
+    assert(checkpoints.some(cp => cp?.kind === 'status-web-v1' && cp.nextPage === 2));
+    assert(warnings.some(m => m.includes('10 / 13')) && warnings.some(m => m.includes('1 条')));
+});
+await check('status: web fallback resumes from checkpoint and rejects challenge pages', async () => {
+    const parser = await load('services/html_parser.js');
+    const parse = parser.namespace.default;
+    let calledApi = false;
+    const {task, db} = await setup('status', async url => {
+        if (url.includes('/rexxar/')) { calledApi = true; return json({items: []}); }
+        assert(url.includes('?p=2'), 'resumed web fallback must start at checkpoint page');
+        return html('<div class="status-item" data-sid="55"><div class="status-saying"><blockquote><p>resumed</p></blockquote></div></div>');
+    }, storage([{table: 'status', version: 2}]), {id: 1, uid: 'alice', statuses_count: 1});
+    task.parseHTML = parse;
+    task.checkpoint = {kind: 'status-web-v1', nextPage: 2};
+    await task.run();
+    assert.equal(calledApi, false);
+    assert.equal((await db.status.get(55)).status.text, 'resumed');
+    assert.equal(task.completion, 1);
+
+    const blocked = await setup('status', async url => url.includes('/rexxar/') ?
+        json({items: []}) : {status: 200, url: 'https://www.douban.com/misc/sorry?original-url=x', text: async () => '<html><title>禁止访问</title></html>'},
+        storage(), {id: 1, uid: 'alice', statuses_count: 5});
+    blocked.task.parseHTML = parse;
+    await assert.rejects(() => blocked.task.run(), err => err.httpStatus === 429 && /访问限制/.test(err.message));
+});
 function interestFetch({failSlice = false} = {}) {
     return async url => {
         const params = new URL(url).searchParams;
