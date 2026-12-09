@@ -327,6 +327,35 @@ await check('a second worker death before checkpoint reset persistence cannot re
     assert.equal((await live.annotation.get(900)).annotation.fulltext, 'page one');
 });
 
+await check('doulist publishes valid doulists when another doulist lacks an ID', async () => {
+    const Job = modules.get(resolve(root, 'services/Job.js')).namespace.default;
+    const Doulist = modules.get(resolve(root, 'tasks/doulist.js')).namespace.default;
+    const warnings = [];
+    const logger = {debug() {}, error() {}, warning: msg => warnings.push(msg)};
+    const service = {logger, saveState: async () => {}, continue: async () => {}, dispatchEvent() {}, requestInterval: 0};
+    const job = new Job(service);
+    job._id = 106;
+    job.checkin = async () => job._session = {userId: 101, cookies: {ck: 'test'}, userInfo: {id: 101}};
+    const task = new Doulist();
+    job.addTask(task);
+    context.fetch = async url => {
+        if (url.includes('owned_doulists')) return {status: 200, json: async () => ({total: 0, doulists: []})};
+        if (url.includes('following_doulists')) {
+            return {status: 200, json: async () => ({total: 2, doulists: [
+                {title: 'good doulist', desc: '', url: 'https://www.douban.com/doulist/22/'},
+                {title: 'broken doulist', desc: '', url: 'https://www.douban.com/other/'},
+            ]})};
+        }
+        return {status: 200, text: async () => '<html><body></body></html>'};
+    };
+    await job.run();
+    assert.equal(job._failedTasks.length, 0);
+    assert(job._completedTaskTypes.includes('Doulist'));
+    assert.equal((await live.doulist.get(22))?.doulist?.title, 'good doulist');
+    assert.equal((await live.table('version').get('doulist'))?.version, 106);
+    assert(warnings.some(msg => msg.includes('broken doulist')));
+});
+
 await check('account deletion removes all its private stage databases and preserves other accounts', async () => {
     await storage.global.open();
     await storage.global.account.put({userId: 101});

@@ -164,13 +164,16 @@ Object.assign(invalidDoulist, {
 await assert.rejects(() => invalidDoulist.run(), /豆列接口响应格式错误/);
 
 const savedDoulists = [];
+const doulistWarnings = [];
+const doulistVersions = [];
 const recoveredDoulist = new Doulist();
 Object.assign(recoveredDoulist, {
     jobId: 6, diagnosticRunId: 'run-recovered-doulist',
     targetUser: {id: 1, owned_doulist_count: 0, following_doulist_count: 2},
     session: doulist.session,
+    logger: {debug() {}, warning: msg => doulistWarnings.push(msg), error() {}},
     storage: {
-        table: () => ({put: async () => {}}),
+        table: () => ({put: async row => doulistVersions.push(row)}),
         doulist: {
             get: async id => { assert(Number.isSafeInteger(id)); return null; },
             put: async row => savedDoulists.push(row),
@@ -191,8 +194,26 @@ Object.assign(recoveredDoulist, {
         return {status: 200, text: async () => '<html></html>'};
     },
 });
-await assert.rejects(() => recoveredDoulist.run(), /部分豆列缺少有效 ID/);
+await recoveredDoulist.run();
 assert.deepEqual(savedDoulists.map(row => row.id), [22]);
+assert.equal(recoveredDoulist.completion, 1);
+assert.equal(doulistVersions.at(-1)?.version, 6);
+assert(doulistWarnings.some(msg => msg.includes('missing ID') && msg.includes('https://www.douban.com/other/')));
+
+const allInvalidDoulist = new Doulist();
+Object.assign(allInvalidDoulist, {
+    jobId: 61, diagnosticRunId: 'run-all-invalid-doulist',
+    targetUser: {id: 1, owned_doulist_count: 0, following_doulist_count: 1},
+    session: doulist.session,
+    logger: {debug() {}, warning() {}, error() {}},
+    storage: doulist.storage,
+    parseHTML: doulist.parseHTML,
+    fetch: async url => {
+        if (url.includes('owned_doulists')) return {status: 200, json: async () => ({total: 0, doulists: []})};
+        return {status: 200, json: async () => ({total: 1, doulists: [{title: 'bad', desc: '', url: 'https://www.douban.com/other/'}]})};
+    },
+});
+await assert.rejects(() => allInvalidDoulist.run(), /部分豆列缺少有效 ID/);
 
 const annotationRows = new Map();
 const pageLink = id => ({

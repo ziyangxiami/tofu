@@ -7,6 +7,7 @@ const EVENTS = new Set([
     'annotation.api', 'annotation.fallback', 'annotation.page',
     'doulist.api', 'doulist.missing_tags', 'doulist.invalid_id', 'doulist.invalid_item_id',
     'photo.invalid_id', 'photo.id_recovered', 'doumail.pagination',
+    'status.api', 'status.fallback', 'status.fallback_failed', 'status.verified',
     'interest.segment', 'interest.fallback', 'interest.fallback_failed', 'interest.verified',
 ]);
 const OUTCOMES = new Set(['completed', 'empty', 'failed']);

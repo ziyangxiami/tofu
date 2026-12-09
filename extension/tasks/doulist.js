@@ -87,6 +87,8 @@ export default class Doulist extends Task {
         this.missingTags = 0;
         let invalidListIds = 0;
         let invalidItemIds = 0;
+        let savedLists = 0;
+        let hasEmptyInvalidDoulist = false;
         const profileCount = value => Number.isSafeInteger(Number(value)) && Number(value) >= 0 ? Number(value) : 0;
         const totals = {
             owned: profileCount(this.targetUser.owned_doulist_count),
@@ -110,10 +112,16 @@ export default class Doulist extends Task {
                 totals[type] = segmentTotal = total;
                 this.total = totals.owned + totals.following;
                 const step = pageStep(json, start, PAGE_SIZE, total);
+                let typeIndex = 0;
                 for (let doulist of json.doulists) {
+                    typeIndex++;
                     let doulistId = this.doulistId(doulist);
                     if (doulistId === null) {
                         invalidListIds++;
+                        const typeLabel = type === 'owned' ? '自建豆列' : '关注豆列';
+                        const listTitle = String(doulist?.title || '').trim() || '未知标题';
+                        const listUrl = String(doulist?.url || '').trim() || '无链接';
+                        this.logger?.warning(`${typeLabel}第 ${start + typeIndex} 个「${listTitle}」（${listUrl}）缺少有效 ID，已跳过。`);
                         await recordDiagnostic(this.diagnosticRunId, 'doulist.invalid_id', {
                             task: 'Doulist', listType: type, count: 1,
                         });
@@ -138,6 +146,8 @@ export default class Doulist extends Task {
                     }
                     const DOULIST_PAGE_SIZE = 25;
                     let doulistTotalPage = 1;
+                    let doulistSavedItems = 0;
+                    let doulistInvalidItems = 0;
                     for (let i = 0; i < doulistTotalPage; i ++) {
                         let fetch = await this.fetch
                         let response = await fetch(doulist.url + '?start=' + i * DOULIST_PAGE_SIZE);
@@ -160,11 +170,15 @@ export default class Doulist extends Task {
                             let itemId = this.numericId(String(item.id || '').match(/(\d+)$/)?.[1]);
                             if (itemId === null) {
                                 invalidItemIds++;
+                                doulistInvalidItems++;
+                                this.logger?.warning(`豆列「${doulist?.title || doulistId}」（ID: ${doulistId}，第 ${i + 1} 页）存在缺少有效 ID 的条目，已跳过。`);
                                 continue;
                             }
                             let itemBody = item.querySelector('.bd');
                             if (!itemBody) {
                                 invalidItemIds++;
+                                doulistInvalidItems++;
+                                this.logger?.warning(`豆列「${doulist?.title || doulistId}」（ID: ${doulistId}，第 ${i + 1} 页）存在结构异常条目，已跳过。`);
                                 continue;
                             }
                             let itemTypes = [];
@@ -231,9 +245,14 @@ export default class Doulist extends Task {
                                 }    
                             }
                             await this.storage.doulistItem.put(itemRow);
+                            doulistSavedItems++;
                         }
                     }
+                    if (doulistInvalidItems > 0 && doulistSavedItems === 0) {
+                        hasEmptyInvalidDoulist = true;
+                    }
                     await this.storage.doulist.put(doulistRow);
+                    savedLists++;
                     this.step();
                 }
                 start += step;
@@ -249,11 +268,16 @@ export default class Doulist extends Task {
                 task: 'Doulist', count: invalidItemIds,
             });
         }
-        if (invalidListIds > 0 || invalidItemIds > 0) {
-            throw new TaskError('部分豆列缺少有效 ID，其他可识别内容已保存');
+        if ((invalidListIds > 0 && savedLists === 0) || hasEmptyInvalidDoulist) {
+            throw new TaskError('部分豆列缺少有效 ID，无法完成保存');
         }
         await this.storage.table('version').put({table: 'doulist', version: version, updated: Date.now()});
-        this.complete();
+        if (invalidListIds > 0 || invalidItemIds > 0) {
+            this.logger?.warning(`部分豆列或条目缺少有效 ID（跳过 ${invalidListIds} 个无效豆列、${invalidItemIds} 条无效条目），已保存 ${savedLists} 个有效豆列。`);
+            this.completion = savedLists;
+        } else {
+            this.complete();
+        }
     }
 
     get name() {
