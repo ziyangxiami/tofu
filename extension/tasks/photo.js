@@ -14,14 +14,20 @@ export default class Photo extends Task {
         try {
             return {id: numericId(album?.id, '相册'), source: 'id'};
         } catch (error) {
-            // A canonical album URL is another explicit ID source. Never use
-            // parseInt on arbitrary text or invent an ID for a special album.
-            let url;
-            try { url = new URL(album?.url); } catch (error) { /* invalid URL */ }
-            if (url && ['https:', 'http:'].includes(url.protocol) &&
-                ['www.douban.com', 'douban.com'].includes(url.hostname)) {
-                const match = url.pathname.match(/^\/photos\/album\/(\d+)\/?$/);
-                if (match) return {id: numericId(match[1], '相册'), source: 'url'};
+            // A canonical album URL or URI is another explicit ID source. Never
+            // use parseInt on arbitrary text or invent an ID for a special album.
+            for (const candidate of [album?.url, album?.sharing_url]) {
+                let url;
+                try { url = new URL(candidate); } catch (_) { continue; }
+                if (['https:', 'http:'].includes(url.protocol) &&
+                    ['www.douban.com', 'douban.com', 'm.douban.com'].includes(url.hostname)) {
+                    const match = url.pathname.match(/^\/(?:photos\/album|photo_album)\/(\d+)\/?$/);
+                    if (match) return {id: numericId(match[1], '相册'), source: 'url'};
+                }
+            }
+            if (typeof album?.uri === 'string') {
+                const uriMatch = album.uri.match(/^douban:\/\/douban\.com\/(?:photos\/album|photo_album)\/(\d+)\/?(?:\?.*)?$/);
+                if (uriMatch) return {id: numericId(uriMatch[1], '相册'), source: 'url'};
             }
             throw new TaskError('相册缺少有效 ID，且无法从相册网址恢复，已保留旧备份');
         }
@@ -56,6 +62,8 @@ export default class Photo extends Task {
 
         let total = null;
         const albumIds = new Set();
+        let invalidAlbumIds = 0;
+        let savedAlbums = 0;
         for (let start = 0, page = 1; total === null || start < total; page++) {
             let fetch = await this.fetch
             let response = await fetch(baseURL.replace('{start}', start), {headers: {'X-Override-Referer': 'https://m.douban.com/mine/photos'}});
@@ -65,16 +73,22 @@ export default class Photo extends Task {
             let json = await response.json();
             total = this.total = validatePage(json, 'photo_albums', start);
             const step = pageStep(json, start, PAGE_SIZE, total);
+            let pageIndex = 0;
             for (let album of json.photo_albums) {
+                pageIndex++;
                 let resolved;
                 try {
                     resolved = this.resolveAlbumId(album);
                 } catch (error) {
+                    invalidAlbumIds++;
+                    const albumTitle = String(album?.title || '').trim() || '未知相册';
+                    const albumUrl = String(album?.url || '').trim() || '无链接';
+                    this.logger?.warning?.(`第 ${start + pageIndex} 个相册「${albumTitle}」（${albumUrl}）缺少有效 ID，已跳过。`);
                     await recordDiagnostic(this.diagnosticRunId, 'photo.invalid_id', {
                         task: 'Photo', pages: page, count: this.completion,
                         idType: album?.id == null ? 'missing' : typeof album.id,
                     });
-                    throw error;
+                    continue;
                 }
                 const albumId = resolved.id;
                 if (albumIds.has(albumId)) throw new TaskError('相册分页返回重复 ID，已保留旧备份');
@@ -103,9 +117,16 @@ export default class Photo extends Task {
                 }
                 const ALBUM_PAGE_SIZE = 18;
                 let albumTotalPage = 1;
+                let albumPageBase = `https://www.douban.com/photos/album/${albumId}/`;
+                try {
+                    let parsed = new URL(album.url);
+                    if (['https:', 'http:'].includes(parsed.protocol) && ['www.douban.com', 'douban.com'].includes(parsed.hostname)) {
+                        albumPageBase = album.url;
+                    }
+                } catch (_) {}
                 for (let i = 0; i < albumTotalPage; i ++) {
                     let fetch = await this.fetch
-                    let pageURL = new URL(album.url);
+                    let pageURL = new URL(albumPageBase);
                     pageURL.searchParams.set('m_start', i * ALBUM_PAGE_SIZE);
                     let response = await fetch(pageURL.toString());
                     if (response.status != 200) {
@@ -169,11 +190,19 @@ export default class Photo extends Task {
                     }
                 }
                 await this.storage.album.put(albumRow);
+                savedAlbums++;
                 this.step();
             }
             start += step;
         }
+        if (invalidAlbumIds > 0 && savedAlbums === 0) {
+            throw new TaskError('相册缺少有效 ID，且无法从相册网址恢复，已保留旧备份');
+        }
         await this.storage.table('version').put({table: 'photo', version: version, updated: Date.now()});
+        if (invalidAlbumIds > 0) {
+            this.logger?.warning?.(`部分相册缺少有效 ID（跳过 ${invalidAlbumIds} 个特殊或无效相册），已保存 ${savedAlbums} 个有效相册。`);
+            this.completion = savedAlbums;
+        }
         this.total = this.completion;
     }
 
