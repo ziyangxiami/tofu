@@ -6,6 +6,16 @@ export function formatRating(subject) {
     return Number.isFinite(rating) ? rating.toFixed(1) : (subject?.null_rating_reason || '');
 }
 
+async function collectRows(collection) {
+    if (typeof collection?.toArray === 'function') return await collection.toArray();
+    const rows = [];
+    const iterable = typeof collection?.each === 'function' ? collection : collection?.reverse?.();
+    if (typeof iterable?.each === 'function') {
+        await iterable.each(row => { rows.push(row); });
+    }
+    return rows;
+}
+
 
 export default class Exporter {
     static async ready() {
@@ -41,17 +51,16 @@ export default class Exporter {
             'game/mark': '想玩',
             'drama/done': '看过的舞台剧',
             'drama/mark': '想看的舞台剧',
+            'podcast/done': '听过的播客',
+            'podcast/mark': '订阅的播客',
         };
-        for (let type of ['movie', 'music', 'book', 'game', 'drama']) {
+        for (let type of ['movie', 'music', 'book', 'game', 'drama', 'podcast']) {
             for (let status of ['done', 'doing', 'mark']) {
                 let sheetName = sheetNames[`${type}/${status}`];
                 if (!sheetName) continue;
 
-                let collection = storage.local.interest
-                    .where({ type: type, status: status })
-                    .reverse();
                 let data = [['标题', '简介', '豆瓣评分', '链接', '创建时间', '我的评分', '标签', '评论', '可见性']];
-                await collection.each(row => {
+                const appendRow = row => {
                     if (!row || !row.interest) return;
                     let {
                         subject,
@@ -59,22 +68,43 @@ export default class Exporter {
                         rating,
                         comment,
                         create_time,
+                        subscribe_time,
                         is_private
                     } = row.interest;
                     let ratingStr = formatRating(subject);
                     let tagsStr = Array.isArray(tags) ? tags.join(',') : (tags ? String(tags) : '');
+                    let timeStr = (type === 'podcast' && status === 'mark') ? (subscribe_time || create_time || '') : (create_time || '');
                     data.push([
                         subject?.title || '',
                         subject?.card_subtitle || '',
                         ratingStr,
                         subject?.url || '',
-                        create_time || '',
+                        timeStr,
                         rating ? rating.value : '',
                         tagsStr,
                         comment || '',
                         is_private ? "private" : "public"
                     ]);
-                });
+                };
+                if (type === 'podcast' && status === 'mark') {
+                    let [marked, listened] = await Promise.all([
+                        collectRows(storage.local.interest.where({ type: 'podcast', status: 'mark' })),
+                        collectRows(storage.local.interest.where({ type: 'podcast', status: 'done' })),
+                    ]);
+                    let subscribedRows = [...marked, ...listened.filter(row => row?.interest?.subscribed)];
+                    subscribedRows.sort((a, b) => {
+                        let tA = String(a.interest?.subscribe_time || a.interest?.create_time || '');
+                        let tB = String(b.interest?.subscribe_time || b.interest?.create_time || '');
+                        let cmp = tB.localeCompare(tA);
+                        return cmp !== 0 ? cmp : (Number(b.id) - Number(a.id));
+                    });
+                    subscribedRows.forEach(appendRow);
+                } else {
+                    let collection = storage.local.interest
+                        .where({ type: type, status: status })
+                        .reverse();
+                    await collection.each(appendRow);
+                }
                 let worksheet = XLSX.utils.aoa_to_sheet(data);
                 XLSX.utils.book_append_sheet(this.workbook, worksheet, sheetName);
             }
@@ -158,6 +188,9 @@ export default class Exporter {
             text += `: ${status.text || ''}`;
             if (status.card) {
                 text += `[推荐]:《${status.card.title || ''}》(${status.card.url || ''})`;
+                if (status.card.subtitle) {
+                    text += ` ${status.card.subtitle}`;
+                }
             }
             if (status.images && status.images.length > 0) {
                 let images = [];
@@ -283,9 +316,14 @@ export default class Exporter {
     }
 
     async exportNote(storage) {
-        let collection = storage.local.note.reverse();
+        let rows = await collectRows(storage.local.note);
+        rows.sort((a, b) => {
+            let cmp = String(b.note?.create_time || '').localeCompare(String(a.note?.create_time || ''));
+            return cmp !== 0 ? cmp : (Number(b.id) - Number(a.id));
+        });
         let data = [['标题', '链接', '创建时间', '修改时间', '内容']];
-        await collection.each(row => {
+        for (let row of rows) {
+            if (!row || !row.note) continue;
             let {
                 title,
                 url,
@@ -300,7 +338,7 @@ export default class Exporter {
                 update_time,
                 fulltext,
             ]);
-        });
+        }
         let worksheet = XLSX.utils.aoa_to_sheet(data);
         XLSX.utils.book_append_sheet(this.workbook, worksheet, '日记');
     }

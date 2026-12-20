@@ -56,13 +56,20 @@ export default class Status extends Task {
     parseWebStatusElement(itemEl, {isReshared = false} = {}) {
         const sid = itemEl.getAttribute?.('data-sid');
         const id = numericId(sid, '广播');
-        const userAnchor = ownElement(itemEl, '.hd a[href*="/people/"]') || ownElement(itemEl, '.hd a');
+        const userAnchor = ownElement(itemEl, '.hd .text a[href*="/people/"]') ||
+            ownElement(itemEl, '.hd a[href*="/people/"]') ||
+            ownElement(itemEl, '.hd a');
         const authorUrl = userAnchor?.getAttribute?.('href') || '';
         const uidMatch = authorUrl.match(/\/people\/([^/?#]+)/);
         const authorUid = uidMatch ? uidMatch[1] : (itemEl.getAttribute?.('data-uid') || String(this.targetUser?.uid || this.targetUser?.id || ''));
         const avatarImg = ownElement(itemEl, '.usr-pic img');
         const authorName = cleanText(userAnchor) || avatarImg?.getAttribute?.('alt') || this.targetUser?.name || '';
         const avatar = avatarImg?.getAttribute?.('src') || '';
+        const hdTextNode = ownElement(itemEl, '.hd .text');
+        let activity = cleanText(hdTextNode);
+        if (activity && authorName && activity.startsWith(authorName)) {
+            activity = activity.slice(authorName.length).trim();
+        }
         const createdNode = ownElement(itemEl, '.actions .created_at') || ownElement(itemEl, '.created_at, .pubtime');
         const createTime = (createdNode?.getAttribute?.('title') || cleanText(createdNode)).trim();
         const permalink = (ownElement(itemEl, '.actions .created_at a') || ownElement(itemEl, 'a[href*="/status/"]'))?.getAttribute?.('href') ||
@@ -70,7 +77,7 @@ export default class Status extends Task {
         const sayingNode = ownElement(itemEl, '.status-saying blockquote p') ||
             ownElement(itemEl, '.status-saying blockquote') ||
             ownElement(itemEl, '.status-saying');
-        const text = cleanText(sayingNode);
+        let text = cleanText(sayingNode);
         const images = [];
         const seenImages = new Set();
         for (const link of ownElements(itemEl, '.pics-wrapper a.view-large, .attachments a.view-large')) {
@@ -87,11 +94,21 @@ export default class Status extends Task {
                 images.push({large: {url: src}, normal: {url: src}});
             }
         }
-        const cardLink = ownElement(itemEl, '.card .title a, .attachment .title a');
+        const cardLink = ownElement(itemEl, '.card .title a, .attachment .title a, .block-note .title a, .block-subject .title a, .mod .title a, .bd .title a');
+        const excerptNode = ownElements(itemEl, '.block-note blockquote p, .block-note blockquote, .block-note .content p, .mod blockquote p, .mod blockquote, .bd blockquote p, .bd blockquote, .card .subtitle, .card .desc, .attachment .desc, .block-subject .info, .block-subject .desc')
+            .find(el => !el.closest?.('.status-saying')) || null;
+        const cardSubtitle = cleanText(excerptNode).replace(/\s*[（(]全文[)）]\s*$/, '').trim();
+        const cardImg = ownElement(itemEl, '.card img, .attachment .pic img, .block-subject .pic img, .block-note .pic img, .mod .pic img');
+        const cardImgSrc = cardImg?.getAttribute?.('src') || '';
         const card = cardLink ? {
             title: cleanText(cardLink),
             url: cardLink.getAttribute?.('href') || '',
+            ...(cardSubtitle ? {subtitle: cardSubtitle} : {}),
+            ...(cardImgSrc ? {image: {normal: {url: cardImgSrc}, large: {url: cardImgSrc}}} : {}),
         } : null;
+        if (!text && !card && cardSubtitle) {
+            text = cardSubtitle;
+        }
         const countOf = selector => {
             const m = cleanText(ownElement(itemEl, selector)).match(/\d+/);
             return m ? Number(m[0]) : 0;
@@ -100,7 +117,7 @@ export default class Status extends Task {
             id: String(id),
             sharing_url: permalink,
             create_time: createTime,
-            activity: '',
+            activity,
             text,
             author: {
                 name: authorName,

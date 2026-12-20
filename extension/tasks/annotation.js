@@ -8,10 +8,49 @@ import {pageStep, assertNotChallengePage} from './_validation.js';
 const PAGE_SIZE = 50;
 const URL_ANNOTATIONS = 'https://m.douban.com/rexxar/api/v2/user/{uid}/annotations?start={start}&count=50&ck={ck}&for_mobile=1';
 const URL_ANNOTATIONS_WEB = 'https://book.douban.com/people/{uid}/annotation/';
+const URL_TOPIC_API = 'https://m.douban.com/rexxar/api/v2/group/topic/{id}?ck={ck}';
 
 
 export default class Annotation extends Task {
+    async fetchTopicAnnotation(topicId, fallback = {}) {
+        let fetch = await this.fetch;
+        let apiURL = URL_TOPIC_API
+            .replace('{id}', encodeURIComponent(topicId))
+            .replace('{ck}', encodeURIComponent(this.session?.cookies?.ck || ''));
+        let response = await fetch(apiURL, {headers: {'X-Override-Referer': 'https://m.douban.com/'}});
+        if (response.status !== 200) {
+            throw new TaskError('读书笔记正文获取失败，已保留旧备份');
+        }
+        let json = await response.json();
+        if (!json || json.code || String(json.id) !== String(topicId)) {
+            throw new TaskError('无法识别读书笔记正文，已保留旧备份');
+        }
+        let content = typeof json.content === 'string' ? json.content : '';
+        if (!content && !fallback.abstract) {
+            throw new TaskError('无法识别读书笔记正文，已保留旧备份');
+        }
+        let figcaptionMatch = content.match(/<figcaption[^>]*>\s*(?:引自\s*)?([^<]+?)\s*<\/figcaption>/i);
+        let title = json.title || fallback.title || '';
+        return {
+            fulltext: content || fallback.abstract || '',
+            create_time: json.create_time || '',
+            update_time: json.update_time || json.create_time || '',
+            read_count: Number(json.read_count) || 0,
+            comments_count: Number(json.comments_count) || fallback.comments_count || 0,
+            rating: json.interest?.rating || null,
+            abstract: json.abstract || fallback.abstract || '',
+            title: title,
+            chapter: figcaptionMatch ? figcaptionMatch[1].trim() : title,
+            subject: json.subject || null,
+        };
+    }
+
     async fetchAnnotation(url) {
+        let topicMatch = String(url || '').match(/\/topic\/(\d+)\/?/);
+        if (topicMatch) {
+            let detail = await this.fetchTopicAnnotation(topicMatch[1]);
+            return detail.fulltext;
+        }
         let fetch = await this.fetch
         let response = await fetch(url);
         if (response.status !== 200) {
@@ -55,8 +94,8 @@ export default class Annotation extends Task {
                 !row.history && (row.history = {});
                 row.history[lastVersion] = row.annotation;
                 // The public HTML fallback contains less subject metadata than
-                // the mobile API. Preserve richer metadata from older backups.
-                annotation.subject = row.annotation.subject || subject;
+                // the mobile/topic API. Preserve richer metadata.
+                annotation.subject = subject?.rating ? subject : (row.annotation.subject || subject);
                 row.annotation = annotation;
             }
         } else {
@@ -110,27 +149,39 @@ export default class Annotation extends Task {
                 for (let item of group.querySelectorAll('.rnotes>li.item')) {
                     let link = item.querySelector('h5>a');
                     let url = link ? (link.getAttribute('href') || '') : '';
-                    let idMatch = url.match(/\/annotation\/(\d+)\/?/);
-                    if (!idMatch) continue;
-                    pageIds.push(idMatch[1]);
+                    let annMatch = url.match(/\/annotation\/(\d+)\/?/);
+                    let topicMatch = !annMatch ? url.match(/\/topic\/(\d+)\/?/) : null;
+                    if (!annMatch && !topicMatch) continue;
+                    let itemId = annMatch ? annMatch[1] : topicMatch[1];
+                    pageIds.push((topicMatch ? 'topic:' : 'ann:') + itemId);
                     let abstractNode = item.querySelector('.abstract');
                     let abstract = abstractNode ? (abstractNode.textContent || abstractNode.text || '').trim() : '';
                     let commentsLink = item.querySelector('a[href*="#comments"]');
                     let commentsMatch = commentsLink ? (commentsLink.textContent || commentsLink.text || '').match(/(\d+)/) : null;
-                    let detail = await this.fetchWebAnnotation(url, abstract);
+                    let commentsCount = commentsMatch ? parseInt(commentsMatch[1]) : 0;
                     let title = link ? (link.textContent || link.text || '').trim() : '';
+                    let detail;
+                    let effectiveSubject = subject;
+                    if (topicMatch) {
+                        detail = await this.fetchTopicAnnotation(itemId, {title, abstract, comments_count: commentsCount});
+                        if (detail.subject) effectiveSubject = detail.subject;
+                    } else {
+                        detail = await this.fetchWebAnnotation(url, abstract);
+                    }
+                    let {subject: _detailSubject, ...detailFields} = detail;
                     let annotation = {
-                        id: idMatch[1],
+                        id: itemId,
                         url: url,
                         title: title,
                         chapter: title,
                         page: '',
                         abstract: abstract,
-                        comments_count: commentsMatch ? parseInt(commentsMatch[1]) : 0,
-                        ...detail,
+                        comments_count: commentsCount,
+                        ...detailFields,
                     };
+                    if (topicMatch) annotation.source_type = 'topic';
                     this.total += 1;
-                    await this.saveAnnotation(annotation, subject, version);
+                    await this.saveAnnotation(annotation, effectiveSubject, version);
                     saved += 1;
                 }
             }
@@ -171,6 +222,72 @@ export default class Annotation extends Task {
         }
     }
 
+    async supplementWebTopicAnnotations(version, seenIds) {
+        let nextURL = URL_ANNOTATIONS_WEB.replace('{uid}', encodeURIComponent(this.targetUser?.uid || this.targetUser?.id || ''));
+        let visited = new Set();
+        while (nextURL) {
+            if (visited.has(nextURL)) break;
+            visited.add(nextURL);
+            let response = await (await this.fetch)(nextURL);
+            if (!response || response.status !== 200 || typeof response.text !== 'function') break;
+            let html = this.parseHTML(await response.text());
+            assertNotChallengePage(html, '读书笔记页面', response.url);
+            let groups = html.querySelectorAll('.annotations-item');
+            if (groups.length === 0) break;
+            let foundNewTopic = false;
+            for (let group of groups) {
+                let subjectLink = group.querySelector('.annotations-context>h3>a');
+                let subjectHref = subjectLink ? (subjectLink.getAttribute('href') || '') : '';
+                let subjectMatch = subjectHref.match(/\/annotation\/(\d+)\/?/);
+                let cover = group.querySelector('.book-cover img');
+                let subject = {
+                    id: subjectMatch ? subjectMatch[1] : '0',
+                    title: subjectLink ? (subjectLink.getAttribute('title') || (subjectLink.textContent || subjectLink.text || '').trim()) : '',
+                    url: subjectMatch ? `https://book.douban.com/subject/${subjectMatch[1]}/` : subjectHref,
+                    card_subtitle: '',
+                    pic: { normal: cover ? (cover.getAttribute('src') || '') : '' },
+                    null_rating_reason: '公开页面未提供评分',
+                };
+                for (let item of group.querySelectorAll('.rnotes>li.item')) {
+                    let link = item.querySelector('h5>a');
+                    let url = link ? (link.getAttribute('href') || '') : '';
+                    let topicMatch = url.match(/\/topic\/(\d+)\/?/);
+                    if (!topicMatch) continue;
+                    let itemId = topicMatch[1];
+                    if (seenIds.has(`topic:${itemId}`)) continue;
+                    seenIds.add(`topic:${itemId}`);
+                    foundNewTopic = true;
+                    let abstractNode = item.querySelector('.abstract');
+                    let abstract = abstractNode ? (abstractNode.textContent || abstractNode.text || '').trim() : '';
+                    let commentsLink = item.querySelector('a[href*="#comments"]');
+                    let commentsMatch = commentsLink ? (commentsLink.textContent || commentsLink.text || '').match(/(\d+)/) : null;
+                    let commentsCount = commentsMatch ? parseInt(commentsMatch[1]) : 0;
+                    let title = link ? (link.textContent || link.text || '').trim() : '';
+                    let detail = await this.fetchTopicAnnotation(itemId, {title, abstract, comments_count: commentsCount});
+                    let effectiveSubject = detail.subject || subject;
+                    let {subject: _detailSubject, ...detailFields} = detail;
+                    let annotation = {
+                        id: itemId,
+                        url: url,
+                        title: title,
+                        chapter: title,
+                        page: '',
+                        abstract: abstract,
+                        comments_count: commentsCount,
+                        source_type: 'topic',
+                        ...detailFields,
+                    };
+                    this.total += 1;
+                    await this.saveAnnotation(annotation, effectiveSubject, version);
+                }
+            }
+            if (!foundNewTopic) break;
+            let nextLink = html.querySelector('.paginator .next a');
+            let href = nextLink ? (nextLink.getAttribute('href') || '') : '';
+            nextURL = href ? new URL(href, nextURL).toString() : null;
+        }
+    }
+
     async run() {
         let version = this.jobId;
 
@@ -189,6 +306,7 @@ export default class Annotation extends Task {
         let total = null;
         let useWebFallback = false;
         let fallbackReason;
+        let seenIds = new Set();
         for (let start = 0, i = 0; total === null || start < total; i++) {
             let fetch = await this.fetch
             let response = await fetch(baseURL.replace('{start}', start), {headers: {'X-Override-Referer': 'https://m.douban.com/'}});
@@ -234,6 +352,8 @@ export default class Annotation extends Task {
             for (let collection of collections) {
                 let subject = collection.subject;
                 for (let annotation of collection.annotations || []) {
+                    let isTopic = /\/topic\/(\d+)\/?/.test(String(annotation.url || ''));
+                    seenIds.add(`${isTopic ? 'topic' : 'ann'}:${annotation.id}`);
                     annotation.fulltext = await this.fetchAnnotation(annotation.url);
                     await this.saveAnnotation(annotation, subject, version);
                 }
@@ -252,6 +372,8 @@ export default class Annotation extends Task {
             };
             await this.saveCheckpoint?.();
             await this.crawlWebpage(version);
+        } else {
+            await this.supplementWebTopicAnnotations(version, seenIds);
         }
         this.total = Math.max(this.total, this.completion);
         await this.storage.table('version').put({table: 'annotation', version: version, updated: Date.now()});
