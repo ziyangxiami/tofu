@@ -431,6 +431,54 @@ await check('photo: recover a nonnumeric album ID from its canonical Douban URL'
     assert.equal((await db.version.get('photo')).version, 2);
     assert.equal(task.completion, 1);
 });
+await check('photo: recovers album ID from m.douban.com URL and douban:// URI', async () => {
+    const fetchedUrls = [];
+    const {task, db} = await setup('photo', async url => {
+        fetchedUrls.push(url);
+        if (url.includes('/rexxar/')) {
+            return json({
+                total: 2,
+                photo_albums: [
+                    {id: 'mobile-only', privacy: 'public', url: 'https://m.douban.com/photos/album/21/'},
+                    {id: 'uri-only', privacy: 'public', url: 'https://example.com/special', uri: 'douban://douban.com/photo_album/22'},
+                ],
+            });
+        }
+        const id = url.includes('/21/') ? 210 : 220;
+        return html(`<a class="photolst_photo" href="https://www.douban.com/photos/photo/${id}/"><img src="https://img.doubanio.com/m/${id}.jpg"></a>`);
+    });
+    await task.run();
+    assert.equal((await db.album.get(21)).id, 21);
+    assert.equal((await db.album.get(22)).id, 22);
+    assert.equal((await db.photo.get(210)).album, 21);
+    assert.equal((await db.photo.get(220)).album, 22);
+    assert(fetchedUrls.some(u => u.startsWith('https://www.douban.com/photos/album/21/')));
+    assert(fetchedUrls.some(u => u.startsWith('https://www.douban.com/photos/album/22/')));
+    assert.equal(task.completion, 2);
+    assert.equal(task.total, 2);
+});
+await check('photo: skips unresolvable special album with warning and publishes valid albums', async () => {
+    const warnings = [];
+    const {task, db} = await setup('photo', async url => url.includes('/rexxar/') ?
+        json({
+            total: 2,
+            photo_albums: [
+                {id: 'default', title: '广播相册', url: 'https://www.douban.com/people/1/photos'},
+                {id: '10', title: '正常相册', privacy: 'public', url: 'https://www.douban.com/photos/album/10/'},
+            ],
+        }) :
+        html('<a class="photolst_photo" href="https://www.douban.com/photos/photo/12/"><img src="https://img.doubanio.com/m/a.jpg"></a>'),
+        storage([{table: 'photo', version: 1}]));
+    task.logger = {debug() {}, warning: msg => warnings.push(msg), error() {}};
+    await task.run();
+    assert.equal((await db.album.get(10)).id, 10);
+    assert.equal((await db.photo.get(12)).album, 10);
+    assert.equal((await db.version.get('photo')).version, 2);
+    assert.equal(task.completion, 1);
+    assert.equal(task.total, 1);
+    assert(warnings.some(m => m.includes('广播相册')));
+    assert(warnings.some(m => m.includes('跳过 1 个')));
+});
 for (const url of ['https://example.com/photos/album/10/', 'https://www.douban.com/people/10/photos',
     'https://www.douban.com/photos/album/0/', 'https://www.douban.com/photos/album/9007199254740992/']) {
     await check('photo: an unresolvable ID fails without guessing or publishing a new version', async () => {
