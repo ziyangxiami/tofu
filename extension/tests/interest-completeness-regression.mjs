@@ -413,7 +413,7 @@ await check('an advertised zero still checks every category and finishes with ze
     await task.run();
     assert.equal(task.completion, 0);
     assert.equal(task.total, 0);
-    assert.equal(source.calls.length, 16);
+    assert.equal(source.calls.length, 18);
     assert.equal((await storage.local.table('version').get('interest')).version, 2);
     storage.local.close();
 });
@@ -501,6 +501,91 @@ await check('interest-v1 checkpoint resumes across /misc/sorry 429 block and ski
     const diag = (await getDiagnosticReport()).entries;
     assert(diag.some(e => e.runId === `interest-checkpoint-${seq}` && e.event === 'interest.fallback_failed' && e.reason === 'rate_limited' && e.pages === 3));
     await snapshot.close();
+    storage.local.close();
+});
+
+await check('podcast: backs up both listened (API) and subscribed (web) without &subject collision and exports both sheets', async () => {
+    const podcastWebHtml = `
+      <div class="tabs">
+        <a href="/people/129367051/podcasts" class="on">已订阅(2)</a>
+        <a href="?action=collect">已听过(1)</a>
+      </div>
+      <div class="podcast-list">
+        <div class="common-item">
+          <div class="pic"><a href="https://www.douban.com/podcast/36729578/"><img src="https://img.example/p2.jpg" alt="起朱楼宴宾客" /></a></div>
+          <div class="content">
+            <div class="title"><a href="https://www.douban.com/podcast/36729578/">起朱楼宴宾客</a></div>
+            <div class="desc">2026-12-18 订阅</div>
+          </div>
+        </div>
+        <div class="common-item">
+          <div class="pic"><a href="https://www.douban.com/podcast/36692767/"><img src="https://img.example/p1.jpg" alt="半拿铁" /></a></div>
+          <div class="content">
+            <div class="title"><a href="https://www.douban.com/podcast/36692767/">半拿铁 | 商业沉浮录</a></div>
+            <div class="desc">2024-01-17 订阅</div>
+          </div>
+        </div>
+      </div>
+    `;
+    const {storage, task} = await setup(async url => {
+        const parsed = new URL(url);
+        if (parsed.hostname === 'www.douban.com' && parsed.pathname.endsWith('/podcasts')) {
+            return {status: 200, url, text: async () => podcastWebHtml};
+        }
+        if (!parsed.searchParams.has('type')) return json({total: 1});
+        if (parsed.searchParams.get('type') === 'podcast' && parsed.searchParams.get('status') === 'done') {
+            return json({
+                start: 0, count: 50, total: 1,
+                interests: [{
+                    id: 4060481529, status: 'done', comment: '精彩绝伦', tags: ['商业'],
+                    create_time: '2024-01-17 08:46:46', is_private: false,
+                    rating: {value: 5, max: 5, star_count: 5},
+                    subject: {
+                        id: '36692767', type: 'podcast', title: '半拿铁 | 商业沉浮录',
+                        url: 'https://www.douban.com/podcast/36692767/',
+                        card_subtitle: '潇磊&刘飞 / 商业科技',
+                        pic: {normal: 'https://img.example/p1.jpg'},
+                        rating: {value: 9.3, count: 3388},
+                    },
+                }],
+            });
+        }
+        return json({start: 0, count: 50, total: 0, interests: []});
+    });
+    await task.run();
+    assert.equal(task.completion, 2);
+    assert.equal(task.total, 2);
+    assert.equal(await storage.local.interest.count(), 2);
+
+    const listened = await storage.local.interest.where('subject').equals(36692767).first();
+    assert.equal(listened.type, 'podcast');
+    assert.equal(listened.status, 'done');
+    assert.equal(listened.interest.comment, '精彩绝伦');
+    assert.equal(listened.interest.rating.value, 5);
+    assert.equal(listened.interest.subscribed, true);
+    assert.equal(listened.interest.subscribe_time, '2024-01-17');
+
+    const subOnly = await storage.local.interest.where('subject').equals(36729578).first();
+    assert.equal(subOnly.type, 'podcast');
+    assert.equal(subOnly.status, 'mark');
+    assert.equal(subOnly.interest.subscribed, true);
+    assert.equal(subOnly.interest.create_time, '2026-12-18');
+
+    const exporter = new Exporter();
+    await exporter.exportInterest(storage);
+    const XLSX = context.XLSX;
+    const bytes = XLSX.write(exporter.workbook, {bookType: 'xlsx', type: 'array'});
+    const workbook = XLSX.read(bytes, {type: 'array'});
+    const listenedSheet = XLSX.utils.sheet_to_json(workbook.Sheets['听过的播客'], {header: 1});
+    assert.equal(listenedSheet.length, 2);
+    assert.equal(listenedSheet[1][0], '半拿铁 | 商业沉浮录');
+    assert.equal(listenedSheet[1][7], '精彩绝伦');
+    const subSheet = XLSX.utils.sheet_to_json(workbook.Sheets['订阅的播客'], {header: 1});
+    assert.equal(subSheet.length, 3, 'subscribed sheet must include both subscribed-only and listened+subscribed podcasts');
+    assert.equal(subSheet[1][0], '起朱楼宴宾客');
+    assert.equal(subSheet[1][4], '2026-12-18');
+    assert.equal(subSheet[2][0], '半拿铁 | 商业沉浮录');
+    assert.equal(subSheet[2][4], '2024-01-17');
     storage.local.close();
 });
 

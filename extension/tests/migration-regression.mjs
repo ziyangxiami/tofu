@@ -227,4 +227,25 @@ await check('missing preview, mixed/offline migrations and duplicate selections 
     await assert.rejects(() => service.createJob(null, null, [{name: 'note'}, {name: 'NOTE'}]), /重复/);
     assert.equal(service._jobQueue.length, before);
 });
+await check('interest migration supports podcast listened and subscribed rows via ilmen endpoint', async () => {
+    const Type = modules.get(resolve(root, 'tasks/migrate/interest.js')).namespace.default;
+    const calls = [];
+    versions.set('interest', 2);
+    tableRows.set('interest', [
+        {id: 1, type: 'podcast', subject: 36692767, status: 'done', version: 2, interest: {rating: {value: 5}, comment: '好听'}},
+        {id: 2, type: 'podcast', subject: 36729578, status: 'mark', version: 2, interest: {subscribed: true, comment: ''}},
+    ]);
+    const task = new Type();
+    task.init(async (url, opts) => {
+        calls.push({url, body: opts?.body});
+        return ok({r: 0, result: true});
+    }, logger, 78, clone(session), db, {id: 20}, false);
+    task.checkpoint = {kind: 'migration-v1', sourceUserId: 10, destinationUserId: 20, sourceVersion: 2, receipts: {}};
+    task.saveCheckpoint = async () => {};
+    await task.run();
+    assert.equal(task.completion, 2);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].url, 'https://www.douban.com/j/ilmen/thing/36692767/interest');
+    assert.equal(calls[1].url, 'https://www.douban.com/j/ilmen/thing/36729578/interest');
+});
 console.log(`migration regression: ${cases} cases passed; no live writes`);

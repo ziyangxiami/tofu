@@ -487,17 +487,35 @@ class Interest extends SegmentsPanel {
             return 0;
         }
         let currentVersion = versionInfo.version;
-        let collection = await storage.local.interest
-            //.where({ version: currentVersion, type: this.type, status: this.status })
-            .where({ type: this.type, status: this.status })
-            .offset(this.pageSize * (this.page - 1)).limit(this.pageSize)
-            .reverse()
-            .toArray();
-        if (!total) {
-            total = await storage.local.interest
+        let collection;
+        if (this.type === 'podcast' && this.status === 'mark') {
+            let [marked, listened] = await Promise.all([
+                storage.local.interest.where({ type: 'podcast', status: 'mark' }).toArray(),
+                storage.local.interest.where({ type: 'podcast', status: 'done' }).toArray(),
+            ]);
+            let subscribedRows = [...marked, ...listened.filter(row => row?.interest?.subscribed)];
+            subscribedRows.sort((a, b) => {
+                let tA = String(a.interest?.subscribe_time || a.interest?.create_time || '');
+                let tB = String(b.interest?.subscribe_time || b.interest?.create_time || '');
+                let cmp = tB.localeCompare(tA);
+                return cmp !== 0 ? cmp : (Number(b.id) - Number(a.id));
+            });
+            if (!total) total = subscribedRows.length;
+            let start = this.pageSize * (this.page - 1);
+            collection = subscribedRows.slice(start, start + this.pageSize);
+        } else {
+            collection = await storage.local.interest
                 //.where({ version: currentVersion, type: this.type, status: this.status })
                 .where({ type: this.type, status: this.status })
-                .count();
+                .offset(this.pageSize * (this.page - 1)).limit(this.pageSize)
+                .reverse()
+                .toArray();
+            if (!total) {
+                total = await storage.local.interest
+                    //.where({ version: currentVersion, type: this.type, status: this.status })
+                    .where({ type: this.type, status: this.status })
+                    .count();
+            }
         }
         storage.local.close();
         for (let {interest, version} of collection) {
@@ -514,7 +532,10 @@ class Interest extends SegmentsPanel {
                 $interest.find('.rating-count').text(subject.rating?.count || '');
             }
             $interest.find('.subtitle').text(subject.card_subtitle || '');
-            $interest.find('.create-time').text(interest.create_time);
+            let displayTime = (this.type === 'podcast' && this.status === 'mark')
+                ? (interest.subscribe_time || interest.create_time)
+                : interest.create_time;
+            $interest.find('.create-time').text(displayTime);
             $interest.find('.my-comment').text(interest.comment);
             $interest.find('.my-tags').text(interest.tags);
             interest.rating && $interest.find('.my-rating-value').text(interest.rating.value);
@@ -685,16 +706,16 @@ class Note extends Panel {
             return 0;
         }
         let currentVersion = versionInfo.version;
-        let collection = await storage.local.note
-            //.where({ version: currentVersion })
-            .offset(this.pageSize * (this.page - 1)).limit(this.pageSize)
-            .reverse()
-            .toArray();
+        let rows = await storage.local.note.toArray();
+        rows.sort((a, b) => {
+            let cmp = String(b.note?.create_time || '').localeCompare(String(a.note?.create_time || ''));
+            return cmp !== 0 ? cmp : (Number(b.id) - Number(a.id));
+        });
         if (!total) {
-            total = await storage.local.note
-                //.where({ version: currentVersion })
-                .count();
+            total = rows.length;
         }
+        let start = this.pageSize * (this.page - 1);
+        let collection = rows.slice(start, start + this.pageSize);
         storage.local.close();
         for (let {id, version, note} of collection) {
             let $note = $(TEMPLATE_NOTE);

@@ -51,7 +51,7 @@ export function recordDiagnostic(runId, event, details = {}) {
         details.errorStack.match(/\/(tasks|services)\/([a-zA-Z0-9_/-]+\.js):(\d+)(?::\d+)?/) : null;
     const errorLocation = locationMatch ? `${locationMatch[1]}/${locationMatch[2]}:${locationMatch[3]}` : undefined;
     const idType = ['missing', 'string', 'number', 'boolean', 'object'].includes(details.idType) ? details.idType : undefined;
-    const subjectType = ['movie', 'music', 'book', 'game', 'drama'].includes(details.subjectType) ? details.subjectType : undefined;
+    const subjectType = ['movie', 'music', 'book', 'game', 'drama', 'podcast'].includes(details.subjectType) ? details.subjectType : undefined;
     const interestStatus = ['mark', 'doing', 'done'].includes(details.interestStatus) ? details.interestStatus : undefined;
     for (const [key, value] of Object.entries({task, outcome, reason, listType, errorType, errorLocation, idType, subjectType, interestStatus})) {
         if (value !== undefined) entry[key] = value;

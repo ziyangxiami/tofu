@@ -693,4 +693,134 @@ await check('validation rejects /misc/sorry redirects and 禁止访问 captcha p
         err => err.httpStatus === 429 && /访问限制/.test(err.message)
     );
 });
+await check('note: supplements newer /topic/ diaries from web notes page alongside legacy API notes', async () => {
+    const parser = await load('services/html_parser.js');
+    const parse = parser.namespace.default;
+    const requestedUrls = [];
+    const notesWebPage1 = `
+      <div class="note-list">
+        <div class="note-container">
+          <div class="note-header"><h3 class="note-title"><a href="https://www.douban.com/topic/504267734/?_spm_id=MTcxNDg0NQ">今天的诗</a></h3><span class="pub-date">2026-11-01 13:04:15</span></div>
+          <div class="note">渡易水</div>
+        </div>
+        <div class="note-container">
+          <div class="note-header"><h3 class="note-title"><a href="https://www.douban.com/note/859157660/">旧日记</a></h3><span class="pub-date">2024-02-06 21:21:34</span></div>
+        </div>
+      </div>
+      <div class="paginator"><span class="next"><a href="?start=10&type=note">后页</a></span></div>
+    `;
+    const notesWebPage2 = `
+      <div class="note-list">
+        <div class="note-container">
+          <div class="note-header"><h3 class="note-title"><a href="https://www.douban.com/note/859157660/">旧日记</a></h3></div>
+        </div>
+      </div>
+      <div class="paginator"><span class="next"><a href="?start=20&type=note">后页</a></span></div>
+    `;
+    const {task, db} = await setup('note', async url => {
+        requestedUrls.push(url);
+        if (url.includes('/rexxar/api/v2/user/1714845/notes')) {
+            return json({total: 1, notes: [{id: '859157660', url: 'https://www.douban.com/note/859157660/', title: '旧日记', create_time: '2024-02-06 21:21:34', update_time: '2024-02-06 21:21:34'}]});
+        }
+        if (url.includes('/note/859157660/')) {
+            return html('<div id="link-report"><div class="note">Legacy note body</div></div>');
+        }
+        if (url.includes('/people/1714845/notes?start=10')) return html(notesWebPage2);
+        if (url.includes('/people/1714845/notes')) return html(notesWebPage1);
+        if (url.includes('/rexxar/api/v2/group/topic/504267734')) {
+            return json({id: '504267734', type: 'topic', subtype: 'note', title: '今天的诗', url: 'https://www.douban.com/topic/504267734/', create_time: '2026-11-01 13:04:15', update_time: '2026-11-01 13:04:15', content: '<div id="content"><p>渡易水全文</p></div>', abstract: '渡易水', comments_count: 0, read_count: 5});
+        }
+        return html('', 404);
+    }, storage(), {id: 1714845, uid: '1714845', notes_count: 2});
+    task.parseHTML = parse;
+    await task.run();
+    assert.equal(db.note.rows.size, 2);
+    assert.equal((await db.note.get(859157660)).note.fulltext, 'Legacy note body');
+    assert.equal((await db.note.get(504267734)).note.fulltext, '<div id="content"><p>渡易水全文</p></div>');
+    assert.equal(task.completion, 2);
+    assert.equal(task.total, 2);
+    assert(!requestedUrls.some(u => u.includes('start=20')), 'pagination must stop once a page has no new notes');
+});
+await check('annotation: web fallback backs up both newer /topic/ and legacy /annotation/ reading notes', async () => {
+    const parser = await load('services/html_parser.js');
+    const parse = parser.namespace.default;
+    const annListHtml = `
+      <div class="annotations-item">
+        <div class="book-cover"><img src="https://img.example/book.jpg" /></div>
+        <div class="annotations-context">
+          <h3><a href="https://book.douban.com/people/1714845/annotation/34996404/" title="苏东坡新传">苏东坡新传 (2)</a></h3>
+          <ul class="rnotes">
+            <li class="item">
+              <h5><a href="https://www.douban.com/topic/508745581/?_spm_id=MTcxNDg0NQ">而书独存</a></h5>
+              <div class="reading-note"><div class="abstract">后五百岁</div>(<a href="https://www.douban.com/topic/508745581/#comments">1回应</a>)</div>
+            </li>
+            <li class="item more">
+              <h5><a href="https://book.douban.com/annotation/148937726/">多少念念不忘</a></h5>
+              <div class="reading-note"><div class="abstract">旧笔记摘要</div></div>
+            </li>
+          </ul>
+        </div>
+      </div>
+    `;
+    const {task, db} = await setup('annotation', async url => {
+        if (url.includes('/rexxar/api/v2/user/1714845/annotations')) return json({total: 0, collections: []});
+        if (url.includes('book.douban.com/people/1714845/annotation/')) return html(annListHtml);
+        if (url.includes('/rexxar/api/v2/group/topic/508745581')) {
+            return json({
+                id: '508745581', type: 'topic', subtype: 'annotation', title: '而书独存',
+                create_time: '2026-12-15 05:16:05', update_time: '2026-12-15 19:56:31',
+                content: '<div id="content"><figure>摘抄<figcaption>引自 第九章书斋内外</figcaption></figure><p>感想</p></div>',
+                abstract: '后五百岁', comments_count: 1, read_count: 0,
+                subject: {id: '34996404', title: '苏东坡新传', url: 'https://book.douban.com/subject/34996404/', rating: {value: 9.4, count: 9291}, pic: {normal: 'https://img.example/book.jpg'}},
+            });
+        }
+        if (url.includes('book.douban.com/annotation/148937726/')) {
+            return html('<div id="link-report">Legacy annotation body</div><div class="annotation-info"><span class="pubtime">2026-04-20 10:00:00</span></div>');
+        }
+        return html('', 404);
+    }, storage(), {id: 1714845, uid: '1714845'});
+    task.parseHTML = parse;
+    await task.run();
+    assert.equal(db.annotation.rows.size, 2);
+    const topicAnn = await db.annotation.get(508745581);
+    assert.equal(topicAnn.annotation.chapter, '第九章书斋内外');
+    assert.equal(topicAnn.annotation.subject.rating.value, 9.4);
+    assert.equal(topicAnn.subject, 34996404);
+    const legacyAnn = await db.annotation.get(148937726);
+    assert.equal(legacyAnn.annotation.fulltext, 'Legacy annotation body');
+    assert.equal(task.completion, 2);
+});
+await check('status: web fallback parses reading-note activity, card title, excerpt, and permalink', async () => {
+    const parser = await load('services/html_parser.js');
+    const parse = parser.namespace.default;
+    const webPage = `
+      <div class="stream-items">
+        <div class="status-item" data-sid="508745581">
+          <div class="mod">
+            <div class="hd">
+              <div class="usr-pic"><img src="https://img.example/u.jpg" alt="虎子" /></div>
+              <div class="text"><a href="https://www.douban.com/people/1714845/">虎子</a> 写了《<a href="https://book.douban.com/subject/34996404/">苏东坡新传</a>》的读书笔记</div>
+            </div>
+            <div class="bd">
+              <div class="block-note">
+                <div class="title"><a href="https://www.douban.com/topic/508745581/?_spm_id=MTcxNDg0NQ">而书独存</a></div>
+                <blockquote><p>后五百岁浴室丘墟... <a href="https://www.douban.com/topic/508745581/">（全文）</a></p></blockquote>
+              </div>
+            </div>
+            <div class="actions"><span class="created_at" title="2026-12-15 05:16:05"><a href="https://www.douban.com/topic/508745581/">12月15日</a></span></div>
+          </div>
+        </div>
+      </div>
+    `;
+    const {task, db} = await setup('status', async url => url.includes('/rexxar/') ? json({items: []}) : html(webPage),
+        storage(), {id: 1714845, uid: '1714845', statuses_count: 1});
+    task.parseHTML = parse;
+    await task.run();
+    const saved = (await db.status.get(508745581)).status;
+    assert.equal(saved.activity, '写了《苏东坡新传》的读书笔记');
+    assert.equal(saved.card.title, '而书独存');
+    assert(saved.card.url.includes('/topic/508745581/'));
+    assert.equal(saved.card.subtitle, '后五百岁浴室丘墟...');
+    assert.equal(saved.create_time, '2026-12-15 05:16:05');
+});
 console.log(`task audit regression: ${checks} passed`);

@@ -9,8 +9,13 @@ const PAGE_SIZE = 50;
 const URL_INTERESTS = 'https://m.douban.com/rexxar/api/v2/user/{uid}/interests?type={type}&status={status}&start={start}&count={count}&ck={ck}';
 const URL_TOTAL = 'https://m.douban.com/rexxar/api/v2/user/{uid}/interests?ck={ck}&count=1';
 const STATUS_PATHS = {mark: 'wish', doing: 'do', done: 'collect'};
-const SUBJECT_TYPES = ['game', 'music', 'book', 'movie', 'drama'];
+const SUBJECT_TYPES = ['game', 'music', 'book', 'movie', 'drama', 'podcast'];
 const STATUSES = ['mark', 'doing', 'done'];
+const TYPE_STATUSES = {
+    podcast: ['done', 'mark'],
+};
+const URL_PODCASTS_WEB = 'https://www.douban.com/people/{uid}/podcasts';
+const PODCAST_SYNTHETIC_ID_BASE = 900000000000;
 const WEB_PAGE_SIZE = 15;
 const AUTH_ERROR_STATUSES = new Set([401, 403, 429]);
 const WEB_CONFIG = {
@@ -69,6 +74,7 @@ export default class Interest extends Task {
         if (l.status !== r.status) return false;
         if (l.comment !== r.comment) return false;
         if (Boolean(l.is_private) !== Boolean(r.is_private)) return false;
+        if (Boolean(l.subscribed) !== Boolean(r.subscribed)) return false;
         if (l.rating !== r.rating) {
             if (l.rating && r.rating) {
                 if (l.rating.value !== r.rating.value) {
@@ -248,6 +254,180 @@ export default class Interest extends Task {
         return true;
     }
 
+    async crawlPodcastDoneWeb(expectedTotal, save) {
+        const user = encodeURIComponent(this.targetUser?.uid || this.targetUser?.id || '');
+        if (!user) return false;
+        let nextURL = `${URL_PODCASTS_WEB.replace('{uid}', user)}?action=collect`;
+        const visited = new Set();
+        const seenSubjects = new Set();
+        while (nextURL) {
+            if (visited.has(nextURL)) break;
+            visited.add(nextURL);
+            const response = await (await this.fetch)(nextURL, {headers: {'X-Override-Referer': 'https://www.douban.com/'}});
+            if (!response || typeof response.text !== 'function') return false;
+            if (response.status !== 200) {
+                throw httpTaskError(`播客听过页面读取失败（HTTP ${response.status}），已保留旧备份`, response.status);
+            }
+            const html = this.parseHTML(await response.text());
+            assertNotChallengePage(html, '播客听过页面', response.url);
+            if (!html.querySelector('.podcast-list') && !html.querySelector('.tabs')) return false;
+            for (const item of html.querySelectorAll('.podcast-list .common-item')) {
+                const link = item.querySelector('.title a') || item.querySelector('.pic a');
+                const href = (link?.getAttribute?.('href') || '').trim();
+                const match = href.match(/\/podcast\/(\d+)\/?/);
+                if (!match) continue;
+                const subjectId = numericId(match[1], '播客');
+                if (seenSubjects.has(subjectId)) continue;
+                seenSubjects.add(subjectId);
+                const previous = await this.storage.interest.get({subject: subjectId});
+                const id = previous?.id ? numericId(previous.id, '标记') : (PODCAST_SYNTHETIC_ID_BASE + subjectId);
+                const title = (link?.textContent || link?.text || '').replace(/\s+/g, ' ').trim();
+                const cover = item.querySelector('.pic img')?.getAttribute?.('src') || '';
+                const starClass = item.querySelector('.rating-star')?.getAttribute?.('class') || '';
+                const starMatch = starClass.match(/allstar([1-5])0/);
+                const dateText = (item.querySelector('.rating-info .date, .date')?.textContent || '').trim();
+                let comment = '';
+                const contentEl = item.querySelector('.content');
+                if (contentEl) {
+                    for (const child of contentEl.childNodes || []) {
+                        const cls = child.getAttribute?.('class') || '';
+                        if (child.tagName?.toLowerCase?.() === 'div' && !/\b(title|desc|user-operation)\b/.test(cls)) {
+                            const txt = (child.textContent || child.text || '').replace(/\s+/g, ' ').trim();
+                            if (txt) { comment = txt; break; }
+                        }
+                    }
+                }
+                await save({
+                    id,
+                    status: 'done',
+                    comment,
+                    create_time: dateText,
+                    rating: starMatch ? {value: Number(starMatch[1])} : null,
+                    tags: [],
+                    is_private: false,
+                    subject: {
+                        id: String(subjectId),
+                        type: 'podcast',
+                        title,
+                        url: href,
+                        card_subtitle: '',
+                        pic: {normal: cover, large: cover},
+                        null_rating_reason: '公开页面未提供评分',
+                    },
+                }, true);
+            }
+            const nextLink = html.querySelector('.paginator .next a');
+            const nextHref = nextLink ? (nextLink.getAttribute?.('href') || '').trim() : '';
+            nextURL = nextHref ? new URL(nextHref, nextURL).toString() : null;
+        }
+        return expectedTotal === 0 || seenSubjects.size > 0;
+    }
+
+    async crawlPodcastSubscriptions(savedIds, savedSubjects, options = {}) {
+        const {initialIds = null} = options;
+        const ids = new Set(initialIds ? initialIds.keys() : []);
+        const user = encodeURIComponent(this.targetUser?.uid || this.targetUser?.id || '');
+        if (!user) return {savedCount: ids.size, declaredTotal: ids.size};
+        let nextURL = URL_PODCASTS_WEB.replace('{uid}', user);
+        const visited = new Set();
+        const seenSubjects = new Set();
+        let pages = 0;
+        while (nextURL) {
+            if (visited.has(nextURL)) break;
+            visited.add(nextURL);
+            const response = await (await this.fetch)(nextURL, {headers: {'X-Override-Referer': 'https://www.douban.com/'}});
+            if (!response || typeof response.text !== 'function') {
+                return {savedCount: ids.size, declaredTotal: ids.size};
+            }
+            if (response.status === 404) {
+                return {savedCount: ids.size, declaredTotal: ids.size};
+            }
+            if (response.status !== 200) {
+                throw httpTaskError(`播客订阅页面读取失败（HTTP ${response.status}），已保留旧备份`, response.status);
+            }
+            const html = this.parseHTML(await response.text());
+            assertNotChallengePage(html, '播客订阅页面', response.url);
+            if (!html.querySelector('.podcast-list') && !html.querySelector('.tabs')) {
+                return {savedCount: ids.size, declaredTotal: ids.size};
+            }
+            pages++;
+            for (const item of html.querySelectorAll('.podcast-list .common-item')) {
+                const link = item.querySelector('.title a') || item.querySelector('.pic a');
+                const href = (link?.getAttribute?.('href') || '').trim();
+                const match = href.match(/\/podcast\/(\d+)\/?/);
+                if (!match) continue;
+                const subjectId = numericId(match[1], '播客');
+                if (seenSubjects.has(subjectId)) continue;
+                seenSubjects.add(subjectId);
+                const title = (link?.textContent || link?.text || '').replace(/\s+/g, ' ').trim();
+                const cover = item.querySelector('.pic img')?.getAttribute?.('src') || '';
+                const subscribeDate = (item.querySelector('.desc')?.textContent || '')
+                    .replace(/\s+/g, ' ')
+                    .replace(/\s*订阅\s*$/, '')
+                    .trim();
+
+                // A podcast can be both listened ("done") and subscribed. Never
+                // overwrite a listened row's rating/comment under the unique
+                // &subject index; instead annotate it as subscribed.
+                if (savedSubjects.has(subjectId)) {
+                    const existing = await this.storage.interest.get({subject: subjectId});
+                    if (existing?.interest) {
+                        existing.interest.subscribed = true;
+                        if (subscribeDate) existing.interest.subscribe_time = subscribeDate;
+                        await this.storage.interest.put(existing);
+                    }
+                    continue;
+                }
+
+                const previous = await this.storage.interest.get({subject: subjectId});
+                const id = previous?.id ? numericId(previous.id, '标记') : (PODCAST_SYNTHETIC_ID_BASE + subjectId);
+                if (ids.has(id) || savedIds.has(id)) continue;
+                const subjectMeta = previous?.interest?.subject ? {
+                    ...previous.interest.subject,
+                    id: String(subjectId),
+                    type: 'podcast',
+                    title: title || previous.interest.subject.title,
+                    url: href || previous.interest.subject.url,
+                    pic: cover ? {normal: cover, large: cover} : previous.interest.subject.pic,
+                } : {
+                    id: String(subjectId),
+                    type: 'podcast',
+                    title,
+                    url: href,
+                    card_subtitle: '',
+                    pic: {normal: cover, large: cover},
+                    null_rating_reason: '订阅列表未提供评分',
+                };
+                await this.processInterest({
+                    id,
+                    status: 'mark',
+                    subscribed: true,
+                    subscribe_time: subscribeDate,
+                    create_time: subscribeDate,
+                    comment: '',
+                    rating: null,
+                    tags: [],
+                    is_private: false,
+                    subject: subjectMeta,
+                }, this.jobId, 'podcast');
+                savedIds.set(id, subjectId);
+                savedSubjects.set(subjectId, id);
+                ids.add(id);
+                if (this.completion > this.total) this.total = this.completion;
+            }
+            const nextLink = html.querySelector('.paginator .next a');
+            const nextHref = nextLink ? (nextLink.getAttribute?.('href') || '').trim() : '';
+            nextURL = nextHref ? new URL(nextHref, nextURL).toString() : null;
+        }
+        await recordDiagnostic(this.diagnosticRunId, 'interest.segment', {
+            subjectType: 'podcast', interestStatus: 'mark', count: ids.size, total: seenSubjects.size, pages,
+        });
+        await recordDiagnostic(this.diagnosticRunId, 'interest.verified', {
+            subjectType: 'podcast', interestStatus: 'mark', count: ids.size, total: ids.size,
+        });
+        return {savedCount: ids.size, declaredTotal: ids.size};
+    }
+
     async crawlSegment(baseURL, type, status, savedIds, savedSubjects, options = {}) {
         const {initialIds = null, partial = null, onPartial = null} = options;
         const preloadedIds = initialIds ? new Map(initialIds) : new Map();
@@ -399,6 +579,12 @@ export default class Interest extends Task {
                     phase: 'web', total, nextPage: page + 1, webSeen: seen, webFallbackRequired: true,
                 }, page % 10 === 0) : null,
             });
+        } else if (ids.size < total && type === 'podcast' && status === 'done') {
+            this.logger?.warning(`播客标记接口返回数量不足（${ids.size} / ${total}），改用公开页面补齐并核验。`);
+            await recordDiagnostic(this.diagnosticRunId, 'interest.fallback', {
+                subjectType: type, interestStatus: status, count: ids.size, total,
+            });
+            webVerified = await this.crawlPodcastDoneWeb(total, save);
         }
         const unavailable = total - ids.size;
         if (unavailable < 0) {
@@ -489,7 +675,8 @@ export default class Interest extends Task {
         const failedSegments = [];
         let consecutiveAuthErrors = 0;
         outer: for (const type of SUBJECT_TYPES) {
-            for (const status of STATUSES) {
+            const statuses = TYPE_STATUSES[type] || STATUSES;
+            for (const status of statuses) {
                 const segKey = `${type}/${status}`;
                 if (completedSegments[segKey]) {
                     verifiedSaved += completedSegments[segKey].savedCount;
@@ -499,14 +686,18 @@ export default class Interest extends Task {
                 const url = baseURL.replace('{type}', type).replace('{status}', status);
                 try {
                     const activePartial = partialSegment?.key === segKey ? partialSegment : null;
-                    const segment = await this.crawlSegment(url, type, status, savedIds, savedSubjects, {
-                        initialIds: segmentMaps.get(segKey) || null,
-                        partial: activePartial,
-                        onPartial: canCheckpoint ? async (state, flush) => {
-                            partialSegment = {key: segKey, ...state};
-                            await persistCheckpoint(flush);
-                        } : null,
-                    });
+                    const segment = (type === 'podcast' && status === 'mark') ?
+                        await this.crawlPodcastSubscriptions(savedIds, savedSubjects, {
+                            initialIds: segmentMaps.get(segKey) || null,
+                        }) :
+                        await this.crawlSegment(url, type, status, savedIds, savedSubjects, {
+                            initialIds: segmentMaps.get(segKey) || null,
+                            partial: activePartial,
+                            onPartial: canCheckpoint ? async (state, flush) => {
+                                partialSegment = {key: segKey, ...state};
+                                await persistCheckpoint(flush);
+                            } : null,
+                        });
                     completedSegments[segKey] = segment;
                     if (partialSegment?.key === segKey) partialSegment = null;
                     await persistCheckpoint(true);

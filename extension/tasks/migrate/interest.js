@@ -7,6 +7,7 @@ const URLS = {
     book: 'https://book.douban.com/j/subject/{id}/interest',
     game: 'https://www.douban.com/j/ilmen/thing/{id}/interest',
     drama: 'https://www.douban.com/j/location/drama/{id}/interest',
+    podcast: 'https://www.douban.com/j/ilmen/thing/{id}/interest',
 };
 const MARKS = {mark: 'wish', doing: 'do', done: 'collect'};
 
