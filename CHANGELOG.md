@@ -6,6 +6,9 @@
 
 ## 未发布
 
+- 兼容相册移动端 ID 恢复并跳过无法解析的特殊相册（[#12](https://github.com/ziyangxiami/tofu/pull/12)）：相册备份支持从移动端网址（`m.douban.com` / `sharing_url`）与 `douban://` URI 恢复数字相册 ID；个别无有效数字 ID 的特殊系统相册记录警告并跳过，不再中断或回滚其余有效相册。
+- 新增播客版块完整备份支持（[#3](https://github.com/ziyangxiami/tofu/issues/3) / [#11](https://github.com/ziyangxiami/tofu/pull/11)）：支持已听过（评分、标签、短评、标记时间，含公开页补齐）与已订阅列表（含重叠节目合并），接入档案页「听过 / 已订阅」子页签、Excel 导出（`听过的播客` / `订阅的播客`）、诊断白名单与播客标记迁移。
+- 修复新版 `/topic/` 日记与读书笔记及广播卡片解析（[#10](https://github.com/ziyangxiami/tofu/issues/10) / [#11](https://github.com/ziyangxiami/tofu/pull/11)）：日记与读书笔记兼容豆瓣新版 `/topic/` 页面结构并补齐新条目，浏览与导出按创建时间倒序排列；网页回退广播补齐活动动作文案及日记、书评、笔记卡片标题与摘要解析。
 - 修复 [#7](https://github.com/ziyangxiami/tofu/issues/7)：当广播移动端接口在第一页后停止翻页时，自动回退抓取网页端公开广播分页（支持嵌套转发提取与断点续传），并以真实入库条数报告进度与不可见条目提示，不再显示虚假的 100% 完成。
 - 修复 [#4](https://github.com/ziyangxiami/tofu/issues/4)：部分豆列缺少有效 ID 时不再中断整批原子快照提交，会跳过无效项、在日志中输出对应豆列分类/序号/标题/链接并完整保存其余有效豆列；仅当全部豆列均无效或单豆列条目整体异常时报错保留旧备份。
 - 新增 `.github/workflows/issue-notify.yml`：通过 GitHub Actions 事件驱动（零轮询）在收到新 Issue 或他人评论时自动推送通知到飞书 / Bark（需在仓库 Secrets 配置对应 Webhook）。
