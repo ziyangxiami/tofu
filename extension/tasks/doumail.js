@@ -43,6 +43,7 @@ export default class Doumail extends Task {
         if (this.isOtherUser) {
             throw new TaskError('不能备份其他用户的豆邮');
         }
+        this.warning = null;
         let pageCount = 1;
         const seenContacts = new Set();
         let savedContacts = 0;
@@ -103,6 +104,12 @@ export default class Doumail extends Task {
                 let lastDate = null;
                 let contactFailed = false;
                 const seenPages = new Set();
+                const pendingMessages = [];
+                const flushPendingMessages = async () => {
+                    while (pendingMessages.length > 0) {
+                        await this.storage.doumail.put(pendingMessages.shift());
+                    }
+                };
                 for (let start = 0, mailPage = 1; readMore; start += PAGE_SIZE, mailPage++) {
                     let postData = new URLSearchParams();
                     postData.append('start', start);
@@ -163,6 +170,7 @@ export default class Doumail extends Task {
                     }
                     readMore = nextReadMore;
                     if (seenPages.has(json.html) || (readMore && !json.html.trim())) {
+                        await flushPendingMessages();
                         throw new TaskError('豆邮分页内容重复或缺失，已保存此前内容');
                     }
                     seenPages.add(json.html);
@@ -198,16 +206,18 @@ export default class Doumail extends Task {
                                 datetime: datetime,
                                 content: content ? content.innerHTML : '',
                             };
-                            await this.storage.doumail.put(doumail);
+                            pendingMessages.push(doumail);
                         }
                     }
                     if (readMore && messages === 0) {
+                        await flushPendingMessages();
                         throw new TaskError('豆邮分页未返回消息，已保存此前内容');
                     }
                 }
                 if (contactFailed) {
                     continue;
                 }
+                await flushPendingMessages();
                 await this.storage.doumailContact.put(doumailContact);
                 savedContacts++;
                 this.step();
@@ -217,7 +227,8 @@ export default class Doumail extends Task {
             throw new TaskError('豆邮接口返回错误或无效内容');
         }
         if (failedContacts > 0) {
-            this.logger?.warning?.(`部分豆邮会话接口返回错误（跳过 ${failedContacts} 个会话），已保存 ${savedContacts} 个有效会话。`);
+            this.warning = `部分豆邮会话接口返回错误（跳过 ${failedContacts} 个会话），已保存 ${savedContacts} 个有效会话。`;
+            this.logger?.warning?.(this.warning);
         }
         // pageCount * PAGE_SIZE is only an estimate while scanning. The last
         // page can have fewer contacts; do not inflate the final saved count.

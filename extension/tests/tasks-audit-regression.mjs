@@ -474,6 +474,30 @@ await check('doumail: skips a contact returning json.err and saves remaining val
     assert.equal(task.total, 1);
     assert(warnings.some(m => m.includes('失效会话')));
     assert(warnings.some(m => m.includes('跳过 1 个会话') && m.includes('已保存 1 个有效会话')));
+    assert.match(task.warning, /跳过 1 个会话.*已保存 1 个有效会话/);
+});
+await check('doumail: skips a contact failing on page 2 without leaving orphan messages from page 1', async () => {
+    const warnings = [];
+    const {task, db} = await setup('doumail', async (_url, init) => {
+        if (init?.method !== 'POST') return html(twoMailContacts);
+        const targetId = init.body.get('target_id');
+        const start = init.body.get('start');
+        if (targetId === '10' && start === '0') {
+            return json({more: true, html: '<div class="chat" data="101"><div class="content">Page 1 orphan</div></div>'});
+        }
+        if (targetId === '10') {
+            return json({err: 'contact_unavailable', more: false, html: ''});
+        }
+        return json({more: false, html: '<div class="chat" data="111"><div class="content">Saved message</div></div>'});
+    });
+    task.logger = {debug() {}, warning: msg => warnings.push(msg), error() {}};
+    await task.run();
+    assert.equal(await db.doumailContact.get(10), undefined);
+    assert.equal(await db.doumail.get(101), undefined);
+    assert.equal((await db.doumailContact.get(11)).id, 11);
+    assert.equal((await db.doumail.get(111)).content, 'Saved message');
+    assert.equal(db.doumail.rows.size, 1);
+    assert.match(task.warning, /跳过 1 个会话.*已保存 1 个有效会话/);
 });
 await check('doumail: fails closed when every contact returns json.err', async () => {
     const {task, db} = await setup('doumail', async (_url, init) => {
