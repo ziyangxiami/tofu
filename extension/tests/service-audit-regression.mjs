@@ -438,4 +438,130 @@ assert.equal(filesCalls, 1, 'retry must re-run Files after upstream Photo task')
     assert.equal(pacedSvc._currentJob._pacing.adaptive, true);
 }
 
+// Service.getFetchURL enforces HTTPS: upgrades http:// Douban URLs, rejects non-Douban http:// and non-HTTPS schemes.
+{
+    const outboundRequests = [];
+    const httpsSvc = {
+        requestInterval: 0,
+        adaptivePacing: false,
+        logger: {debug() {}, error() {}},
+        dispatchEvent() {},
+        continue: async () => {},
+    };
+    context.fetch = async (resource, init = {}) => {
+        const url = typeof resource === 'string' ? resource : resource.url;
+        outboundRequests.push({url, credentials: init.credentials});
+        return {status: 200, text: async () => '', json: async () => ({})};
+    };
+    const safeFetch = Service.getFetchURL(httpsSvc);
+
+    await safeFetch('http://www.douban.com/photos/album/12345/?m_start=0', {}, true, 0);
+    await safeFetch('http://img1.doubanio.com/view/photo/l/public/p1.jpg', {}, true, 0);
+    await safeFetch(new Request('http://m.douban.com/rexxar/api/v2/user/1'), {}, true, 0);
+    assert.deepEqual(outboundRequests.map(r => r.url), [
+        'https://www.douban.com/photos/album/12345/?m_start=0',
+        'https://img1.doubanio.com/view/photo/l/public/p1.jpg',
+        'https://m.douban.com/rexxar/api/v2/user/1',
+    ]);
+    assert.equal(outboundRequests.filter(r => r.url.startsWith('http://') && r.credentials === 'include').length, 0);
+
+    const beforeReject = outboundRequests.length;
+    for (const badUrl of [
+        'http://example.test/data',
+        'http://evil-douban.com/photos/album/1/',
+        'http://douban.com.evil.com/photos/album/1/',
+        'ftp://www.douban.com/file',
+        'javascript:alert(1)',
+    ]) {
+        await assert.rejects(() => safeFetch(badUrl, {}, true, 2), /HTTPS/);
+    }
+    assert.equal(outboundRequests.length, beforeReject, 'rejected non-HTTPS requests must never invoke fetch');
+
+    // Photo.run with Service.getFetchURL on an http:// album URL never issues a plaintext credentialed request.
+    const photoMod = new vm.SourceTextModule(source('tasks/photo.js'), {context});
+    await photoMod.link(s => ({
+        '../services/Task.js': realTaskMod,
+        '../services/TaskError.js': realTaskError,
+        './_validation.js': realValidation,
+        '../services/diagnostics.js': diagnostics,
+    })[s]);
+    await photoMod.evaluate();
+    const Photo = photoMod.namespace.default;
+
+    const photoOutbound = [];
+    context.fetch = async (resource, init = {}) => {
+        const url = typeof resource === 'string' ? resource : resource.url;
+        photoOutbound.push({url, credentials: init.credentials});
+        if (url.includes('/photo_albums?')) {
+            return {
+                status: 200,
+                json: async () => ({
+                    total: 1,
+                    photo_albums: [{
+                        id: '12345',
+                        title: 'Legacy Album',
+                        url: 'http://www.douban.com/photos/album/12345/',
+                        privacy: 'public',
+                        photos_count: 0,
+                    }],
+                }),
+            };
+        }
+        return {status: 200, url, text: async () => '<div class="photolst"></div>'};
+    };
+    const photoTask = new Photo();
+    const emptyTable = () => ({get: async () => null, put: async () => {}});
+    Object.assign(photoTask, {
+        jobId: 1,
+        targetUser: {id: 1, photo_albums_count: 1},
+        session: {cookies: {ck: 'test'}},
+        storage: {album: emptyTable(), photo: emptyTable(), table: () => emptyTable()},
+        logger: {debug() {}, warning() {}, error() {}},
+        parseHTML: () => ({querySelectorAll: () => [], querySelector: () => null}),
+        step() {},
+        fetch: Service.getFetchURL(httpsSvc),
+    });
+    await photoTask.run();
+    const plaintextCredReqs = photoOutbound.filter(r => r.url.startsWith('http://') && r.credentials === 'include');
+    assert.equal(plaintextCredReqs.length, 0, 'Photo.run must never send credentialed http:// requests');
+    assert(
+        photoOutbound.some(r => r.url === 'https://www.douban.com/photos/album/12345/?m_start=0' && r.credentials === 'include'),
+        'Photo.run must upgrade http:// Douban album URLs to https://'
+    );
+
+    // Photo.run itself normalizes album.url to https: even when called with a raw fetch mock.
+    const rawPhotoUrls = [];
+    const directPhotoTask = new Photo();
+    Object.assign(directPhotoTask, {
+        jobId: 2,
+        targetUser: {id: 1, photo_albums_count: 1},
+        session: {cookies: {ck: 'test'}},
+        storage: {album: emptyTable(), photo: emptyTable(), table: () => emptyTable()},
+        logger: {debug() {}, warning() {}, error() {}},
+        parseHTML: () => ({querySelectorAll: () => [], querySelector: () => null}),
+        step() {},
+        fetch: async url => {
+            rawPhotoUrls.push(url);
+            if (url.includes('/photo_albums?')) {
+                return {
+                    status: 200,
+                    json: async () => ({
+                        total: 1,
+                        photo_albums: [{
+                            id: '12345',
+                            title: 'Legacy Album',
+                            url: 'http://www.douban.com/photos/album/12345/',
+                            privacy: 'public',
+                            photos_count: 0,
+                        }],
+                    }),
+                };
+            }
+            return {status: 200, url, text: async () => '<div class="photolst"></div>'};
+        },
+    });
+    await directPhotoTask.run();
+    assert(rawPhotoUrls.every(url => url.startsWith('https://')), 'Photo.run must normalize albumPageBase to https://');
+}
+
 console.log('Service retry, cancel, credential stripping and Job roundtrip passed.');

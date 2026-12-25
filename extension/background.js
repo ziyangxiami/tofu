@@ -29,7 +29,7 @@ if (runtime && runtime.onInstalled) {
                                 { "header": "Referer", "operation": "set", "value": "https://m.douban.com/mine/movie" }
                             ]
                         },
-                        "condition": { "urlFilter": "*/rexxar/api/v2/user/*/reviews*", "resourceTypes": ["xmlhttprequest"] }
+                        "condition": { "urlFilter": "https://*.douban.com/rexxar/api/v2/user/*/reviews*", "requestDomains": ["douban.com"], "resourceTypes": ["xmlhttprequest"] }
                     },
                     {
                         "id": 102,
@@ -40,7 +40,7 @@ if (runtime && runtime.onInstalled) {
                                 { "header": "Referer", "operation": "set", "value": "https://m.douban.com/mine/statuses" }
                             ]
                         },
-                        "condition": { "urlFilter": "*/rexxar/api/v2/status/*", "resourceTypes": ["xmlhttprequest"] }
+                        "condition": { "urlFilter": "https://*.douban.com/rexxar/api/v2/status/*", "requestDomains": ["douban.com"], "resourceTypes": ["xmlhttprequest"] }
                     },
                     {
                         "id": 103,
@@ -51,7 +51,7 @@ if (runtime && runtime.onInstalled) {
                                 { "header": "Referer", "operation": "set", "value": "https://m.douban.com/mine/statuses" }
                             ]
                         },
-                        "condition": { "urlFilter": "*/rexxar/api/v2/status/user_timeline/*", "resourceTypes": ["xmlhttprequest"] }
+                        "condition": { "urlFilter": "https://*.douban.com/rexxar/api/v2/status/user_timeline/*", "requestDomains": ["douban.com"], "resourceTypes": ["xmlhttprequest"] }
                     },
                     {
                         "id": 104,
@@ -62,7 +62,7 @@ if (runtime && runtime.onInstalled) {
                                 { "header": "Referer", "operation": "set", "value": "https://m.douban.com/mine/" }
                             ]
                         },
-                        "condition": { "urlFilter": "*/rexxar/api/v2/user/*/interests*", "resourceTypes": ["xmlhttprequest"] }
+                        "condition": { "urlFilter": "https://*.douban.com/rexxar/api/v2/user/*/interests*", "requestDomains": ["douban.com"], "resourceTypes": ["xmlhttprequest"] }
                     },
                     {
                         "id": 107,
@@ -73,7 +73,7 @@ if (runtime && runtime.onInstalled) {
                                 { "header": "Referer", "operation": "set", "value": "https://m.douban.com/mine/doulist" }
                             ]
                         },
-                        "condition": { "urlFilter": "*/rexxar/api/v2/user/*/*doulists*", "resourceTypes": ["xmlhttprequest"] }
+                        "condition": { "urlFilter": "https://*.douban.com/rexxar/api/v2/user/*/*doulists*", "requestDomains": ["douban.com"], "resourceTypes": ["xmlhttprequest"] }
                     },
                     {
                         "id": 105,
@@ -84,7 +84,7 @@ if (runtime && runtime.onInstalled) {
                                 { "header": "Referer", "operation": "set", "value": "https://m.douban.com/" }
                             ]
                         },
-                        "condition": { "urlFilter": "*://*.douban.com/*", "resourceTypes": ["xmlhttprequest"] }
+                        "condition": { "urlFilter": "https://*.douban.com/*", "requestDomains": ["douban.com"], "resourceTypes": ["xmlhttprequest"] }
                     },
                     {
                         "id": 106,
@@ -95,7 +95,7 @@ if (runtime && runtime.onInstalled) {
                                 { "header": "Referer", "operation": "set", "value": "https://m.douban.com/" }
                             ]
                         },
-                        "condition": { "urlFilter": "*://*.doubanio.com/*", "resourceTypes": ["image", "xmlhttprequest"] }
+                        "condition": { "urlFilter": "https://*.doubanio.com/*", "requestDomains": ["doubanio.com"], "resourceTypes": ["image", "xmlhttprequest"] }
                     }
                 ]
             }).then(() => {

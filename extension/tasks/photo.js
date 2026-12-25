@@ -162,7 +162,8 @@ export default class Photo extends Task {
                 try {
                     let parsed = new URL(album.url);
                     if (['https:', 'http:'].includes(parsed.protocol) && ['www.douban.com', 'douban.com'].includes(parsed.hostname)) {
-                        albumPageBase = album.url;
+                        parsed.protocol = 'https:';
+                        albumPageBase = parsed.toString();
                     }
                 } catch (_) {}
                 for (let i = 0; i < albumTotalPage; i ++) {

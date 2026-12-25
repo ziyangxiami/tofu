@@ -899,6 +899,29 @@ export default class Service extends EventTarget {
         return {interval: effectiveBase + jitter + cooldown, effectiveBase, floor, jitter, cooldown, tier, active};
     }
 
+    static enforceHttpsResource(resource) {
+        const isRequest = typeof Request !== 'undefined' && Request.prototype.isPrototypeOf(resource);
+        const rawUrl = typeof resource === 'string'
+            ? resource
+            : (resource instanceof URL ? resource.href : (resource?.url || ''));
+        let parsed;
+        try {
+            parsed = new URL(rawUrl);
+        } catch (_) {
+            throw new Error('仅允许使用 HTTPS 发起请求');
+        }
+        if (parsed.protocol === 'https:') {
+            return {resource, url: parsed.href};
+        }
+        if (parsed.protocol === 'http:' && /(?:^|\.)douban(?:io)?\.com$/i.test(parsed.hostname)) {
+            parsed.protocol = 'https:';
+            const upgradedUrl = parsed.toString();
+            const upgradedResource = isRequest ? new Request(upgradedUrl, resource) : upgradedUrl;
+            return {resource: upgradedResource, url: upgradedUrl};
+        }
+        throw new Error('仅允许使用 HTTPS 发起请求');
+    }
+
     static getFetchURL(service, isCancelled = () => false) {
         let logger = service.logger;
         let lastRequest = 0;
@@ -907,14 +930,16 @@ export default class Service extends EventTarget {
         const cancelError = () => Object.assign(new Error('任务已取消'), {name: 'TaskError'});
 
         let executeFetch = async (resource, init, continuous, retries) => {
+            const normalized = Service.enforceHttpsResource(resource);
+            resource = normalized.resource;
             const method = String(init?.method ??
                 (typeof Request !== 'undefined' && Request.prototype.isPrototypeOf(resource) ? resource.method : 'GET'))
                 .toUpperCase();
             // A failed response does not establish whether a write reached the
             // server. Only safe read methods may be retried automatically.
             let attemptsLeft = ['GET', 'HEAD', 'OPTIONS'].includes(method) ? retries : 0;
-            const urlStr = typeof resource === 'string' ? resource : (resource?.url || '');
-            const isWebPage = /^https?:\/\/(?:movie|book|music|www)\.douban\.com\/people\//i.test(urlStr);
+            const urlStr = normalized.url;
+            const isWebPage = /^https:\/\/(?:movie|book|music|www)\.douban\.com\/people\//i.test(urlStr);
 
             while (true) {
                 await service.continue();

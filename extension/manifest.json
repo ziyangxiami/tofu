@@ -23,7 +23,6 @@
     "content_scripts": [
         {
             "matches": [
-                "http://*.douban.com/*",
                 "https://*.douban.com/*"
             ],
             "js": ["assistant.js", "shortcuts.js"],
@@ -36,7 +35,6 @@
         "type": "module"
     },
     "host_permissions": [
-        "http://*.douban.com/*",
         "https://*.douban.com/*",
         "https://*.doubanio.com/*",
         "https://api.cloudinary.com/*"
