@@ -2,6 +2,7 @@
 import Task from '../services/Task.js';
 import TaskError from '../services/TaskError.js';
 import {numericId, validatePage, htmlPageCount, pageStep, assertNotChallengePage} from './_validation.js';
+import {fetchRowsByKey, bulkPutPage, bulkUpsertPage} from './_batch.js';
 import {recordDiagnostic} from '../services/diagnostics.js';
 
 
@@ -111,6 +112,12 @@ export default class Photo extends Task {
             let json = await response.json();
             total = this.total = validatePage(json, 'photo_albums', start);
             const step = pageStep(json, start, PAGE_SIZE, total);
+            const pageAlbumIds = [];
+            for (let album of json.photo_albums) {
+                try { pageAlbumIds.push(this.resolveAlbumId(album).id); } catch (_) {}
+            }
+            const existingAlbums = await fetchRowsByKey(this.storage.album, pageAlbumIds, 'id');
+            const pageAlbumRows = [];
             let pageIndex = 0;
             for (let album of json.photo_albums) {
                 pageIndex++;
@@ -141,7 +148,7 @@ export default class Photo extends Task {
                     });
                 }
                 let albumPrivacy = album.privacy;
-                let albumRow = await this.storage.album.get(albumId);
+                let albumRow = existingAlbums.get(albumId);
                 if (albumRow) {
                     let lastVersion = albumRow.version;
                     albumRow.version = version;
@@ -157,6 +164,7 @@ export default class Photo extends Task {
                         album: album,
                     };
                 }
+                existingAlbums.set(albumId, albumRow);
                 const ALBUM_PAGE_SIZE = 18;
                 let albumTotalPage = 1;
                 let albumPageBase = `https://www.douban.com/photos/album/${albumId}/`;
@@ -181,6 +189,7 @@ export default class Photo extends Task {
                     if (photos.length === 0 && (i > 0 || albumTotalPage > 1 || (album.photos_count || 0) > 0)) {
                         throw new TaskError('相册分页未返回照片，已保留旧备份');
                     }
+                    const pagePhotos = [];
                     for (let photoAnchor of photos) {
                         let photoHref = photoAnchor.getAttribute('href') || '';
                         let match = photoHref.match(/https:\/\/www\.douban\.com\/photos\/photo\/(\d+)\//);
@@ -189,52 +198,93 @@ export default class Photo extends Task {
                         let photoImg = photoAnchor.querySelector('img');
                         let photoSrc = photoImg ? (photoImg.getAttribute('src') || '') : '';
                         let photoDescription = photoAnchor.getAttribute('title') || '';
-                        let photoRow = await this.storage.photo.get(photoId);
-                        if (photoRow) {
-                            let lastVersion = photoRow.version;
-                            photoRow.version = version;
-                            if (photoRow.photo.description != photoDescription ||
-                                photoRow.photo.cover != photoSrc) {
-                                !photoRow.history && (photoRow.history = {});
-                                photoRow.history[lastVersion] = JSON.parse(JSON.stringify(photoRow.photo));
-                                photoRow.photo.description = photoDescription;
-                                if (photoRow.photo.cover != photoSrc) {
-                                    if (albumPrivacy != 'public') {
-                                        let rawUrl = await this.fetchPhotoDetail(photoHref);
-                                        photoRow.photo.raw = rawUrl || photoSrc;
-                                    } else {
-                                        photoRow.photo.raw = photoSrc.replace('/m/', '/l/');
+                        pagePhotos.push({photoId, photoHref, photoSrc, photoDescription});
+                    }
+                    if (pagePhotos.length > 0) {
+                        if (albumPrivacy == 'public') {
+                            await bulkUpsertPage(this.storage, this.storage.photo, pagePhotos, {
+                                keyField: 'id',
+                                getKey: entry => entry.photoId,
+                                buildRow: (photoRow, {photoId, photoHref, photoSrc, photoDescription}) => {
+                                    if (photoRow) {
+                                        let lastVersion = photoRow.version;
+                                        photoRow.version = version;
+                                        if (photoRow.photo.description != photoDescription ||
+                                            photoRow.photo.cover != photoSrc) {
+                                            !photoRow.history && (photoRow.history = {});
+                                            photoRow.history[lastVersion] = JSON.parse(JSON.stringify(photoRow.photo));
+                                            photoRow.photo.description = photoDescription;
+                                            if (photoRow.photo.cover != photoSrc) {
+                                                photoRow.photo.raw = photoSrc.replace('/m/', '/l/');
+                                                photoRow.photo.cover = photoSrc;
+                                            }
+                                        }
+                                        return photoRow;
                                     }
-                                    photoRow.photo.cover = photoSrc;
-                                }
-                            }
+                                    return {
+                                        id: photoId,
+                                        album: albumId,
+                                        version: version,
+                                        photo: {
+                                            url: photoHref,
+                                            cover: photoSrc,
+                                            description: photoDescription,
+                                            raw: photoSrc.replace('/m/', '/l/'),
+                                        }
+                                    };
+                                },
+                            });
                         } else {
-                            let rawUrl = photoSrc;
-                            if (albumPrivacy != 'public') {
-                                let fetchedRaw = await this.fetchPhotoDetail(photoHref);
-                                rawUrl = fetchedRaw || photoSrc;
-                            } else {
-                                rawUrl = photoSrc.replace('/m/', '/l/');
-                            }
-                            photoRow = {
-                                id: photoId,
-                                album: albumId,
-                                version: version,
-                                photo: {
-                                    url: photoHref,
-                                    cover: photoSrc,
-                                    description: photoDescription,
-                                    raw: rawUrl,
+                            // Non-public albums may require fetchPhotoDetail network calls.
+                            // Keep IndexedDB transactions closed during network I/O using
+                            // a three-phase page flow: batch read -> fetch details -> batch write.
+                            const existingPhotos = await fetchRowsByKey(
+                                this.storage.photo, pagePhotos.map(entry => entry.photoId), 'id'
+                            );
+                            const rowsToPut = [];
+                            for (const {photoId, photoHref, photoSrc, photoDescription} of pagePhotos) {
+                                let photoRow = existingPhotos.get(photoId);
+                                if (photoRow) {
+                                    let lastVersion = photoRow.version;
+                                    photoRow.version = version;
+                                    if (photoRow.photo.description != photoDescription ||
+                                        photoRow.photo.cover != photoSrc) {
+                                        !photoRow.history && (photoRow.history = {});
+                                        photoRow.history[lastVersion] = JSON.parse(JSON.stringify(photoRow.photo));
+                                        photoRow.photo.description = photoDescription;
+                                        if (photoRow.photo.cover != photoSrc) {
+                                            let rawUrl = await this.fetchPhotoDetail(photoHref);
+                                            photoRow.photo.raw = rawUrl || photoSrc;
+                                            photoRow.photo.cover = photoSrc;
+                                        }
+                                    }
+                                } else {
+                                    let fetchedRaw = await this.fetchPhotoDetail(photoHref);
+                                    let rawUrl = fetchedRaw || photoSrc;
+                                    photoRow = {
+                                        id: photoId,
+                                        album: albumId,
+                                        version: version,
+                                        photo: {
+                                            url: photoHref,
+                                            cover: photoSrc,
+                                            description: photoDescription,
+                                            raw: rawUrl,
+                                        }
+                                    };
                                 }
-                            };
+                                existingPhotos.set(photoId, photoRow);
+                                rowsToPut.push(photoRow);
+                            }
+                            await bulkPutPage(this.storage, this.storage.photo, rowsToPut);
                         }
-                        await this.storage.photo.put(photoRow);
                     }
                 }
-                await this.storage.album.put(albumRow);
+                pageAlbumRows.push(albumRow);
                 savedAlbums++;
                 this.step();
             }
+            await bulkPutPage(this.storage, this.storage.album, pageAlbumRows);
             start += step;
         }
         if (invalidAlbumIds > 0 && savedAlbums === 0) {

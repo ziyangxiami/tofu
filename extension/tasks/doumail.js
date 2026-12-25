@@ -2,6 +2,7 @@
 import Task from '../services/Task.js';
 import TaskError from '../services/TaskError.js';
 import {numericId, htmlPageCount} from './_validation.js';
+import {bulkPutPage} from './_batch.js';
 import {recordDiagnostic} from '../services/diagnostics.js';
 
 
@@ -74,6 +75,7 @@ export default class Doumail extends Task {
                 });
                 throw new TaskError('豆邮分页未返回会话，已保留旧备份');
             }
+            const pageContacts = [];
             for (let contact of contacts) {
                 let operationAnchor = contact.querySelector('.operations>.post_link.report');
                 let userId = numericId(operationAnchor?.dataset?.id || operationAnchor?.getAttribute('data-id'), '豆邮联系人');
@@ -106,9 +108,9 @@ export default class Doumail extends Task {
                 const seenPages = new Set();
                 const pendingMessages = [];
                 const flushPendingMessages = async () => {
-                    while (pendingMessages.length > 0) {
-                        await this.storage.doumail.put(pendingMessages.shift());
-                    }
+                    if (pendingMessages.length === 0) return;
+                    const batch = pendingMessages.splice(0, pendingMessages.length);
+                    await bulkPutPage(this.storage, this.storage.doumail, batch);
                 };
                 for (let start = 0, mailPage = 1; readMore; start += PAGE_SIZE, mailPage++) {
                     let postData = new URLSearchParams();
@@ -195,7 +197,7 @@ export default class Doumail extends Task {
                             let content = div.querySelector('.content');
                             let contentSender = content ? content.querySelector('div.sender') : null;
                             contentSender && contentSender.remove();
-                            let doumail = {
+                            pendingMessages.push({
                                 id: chatId,
                                 contact: userId,
                                 sender: {
@@ -205,8 +207,7 @@ export default class Doumail extends Task {
                                 },
                                 datetime: datetime,
                                 content: content ? content.innerHTML : '',
-                            };
-                            pendingMessages.push(doumail);
+                            });
                         }
                     }
                     if (readMore && messages === 0) {
@@ -218,10 +219,11 @@ export default class Doumail extends Task {
                     continue;
                 }
                 await flushPendingMessages();
-                await this.storage.doumailContact.put(doumailContact);
+                pageContacts.push(doumailContact);
                 savedContacts++;
                 this.step();
             }
+            await bulkPutPage(this.storage, this.storage.doumailContact, pageContacts);
         }
         if (failedContacts > 0 && savedContacts === 0) {
             throw new TaskError('豆邮接口返回错误或无效内容');

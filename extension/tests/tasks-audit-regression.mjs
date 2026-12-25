@@ -39,7 +39,7 @@ async function taskClass(name) {
 const clone = value => value === undefined ? undefined : JSON.parse(JSON.stringify(value));
 function table(key = 'id', initial = []) {
     const rows = new Map(initial.map(row => [row[key], clone(row)]));
-    return {
+    const tbl = {
         rows,
         async get(id) {
             if (typeof id === 'object') return clone([...rows.values()].find(row =>
@@ -53,12 +53,27 @@ function table(key = 'id', initial = []) {
         },
         async update(id, changes) { rows.set(id, {...rows.get(id), ...clone(changes)}); },
         async delete(id) { rows.delete(id); },
+        async bulkGet(keys) { return Promise.all(keys.map(id => tbl.get(id))); },
+        async bulkPut(items) { for (const item of items) await tbl.put(item); },
+        async bulkAdd(items) { for (const item of items) await tbl.add(item); },
+        async bulkDelete(keys) { for (const id of keys) await tbl.delete(id); },
         where(field) {
-            return {equals(value) { return {async delete() {
-                for (const [id, row] of rows) if (row[field] === value) rows.delete(id);
-            }}; }};
+            return {
+                equals(value) { return {async delete() {
+                    for (const [id, row] of rows) if (row[field] === value) rows.delete(id);
+                }}; },
+                anyOf(values) {
+                    const set = new Set(values);
+                    return {async toArray() {
+                        const matched = [];
+                        for (const row of rows.values()) if (set.has(row[field])) matched.push(clone(row));
+                        return matched;
+                    }};
+                },
+            };
         },
     };
+    return tbl;
 }
 function storage(initialVersions = []) {
     const result = {version: table('table', initialVersions), transaction: async (...args) => args.at(-1)()};
@@ -1416,6 +1431,89 @@ await check('diagnostics: note.api event is registered and persists only allowed
     assert.equal(entry.url, undefined);
     assert.equal(entry.cookie, undefined);
     assert.equal(entry.body, undefined);
+});
+await check('batch: interest primary-key replacement rolls back on page bulkPut failure and bounds page transactions', async () => {
+    const db = storage();
+    const old = {id: 7, subject: 1000, version: 1, type: 'game', status: 'mark',
+        interest: {id: 7, subject: {id: 1000}, status: 'mark'}};
+    await db.interest.put(old);
+    let txCount = 0;
+    let bulkPutCalls = 0;
+    const origBulkPut = db.interest.bulkPut;
+    db.transaction = async (mode, target, execute) => {
+        txCount++;
+        const before = clone([...target.rows]);
+        try { return await execute(); }
+        catch (error) {
+            target.rows.clear();
+            for (const [k, v] of before) target.rows.set(k, v);
+            throw error;
+        }
+    };
+    let failOnce = true;
+    db.interest.bulkPut = async items => {
+        bulkPutCalls++;
+        if (failOnce) {
+            failOnce = false;
+            throw new Error('quota exceeded during batch');
+        }
+        return await origBulkPut(items);
+    };
+    const makeFetch = () => async url => {
+        const params = new URL(url).searchParams;
+        if (!params.has('type')) return json({total: 2});
+        if (params.get('type') !== 'game' || params.get('status') !== 'mark') return json({total: 0, interests: []});
+        return json({total: 2, interests: [
+            {id: 8, subject: {id: 1000}, status: 'mark'},
+            {id: 9, subject: {id: 1001}, status: 'mark'},
+        ]});
+    };
+    const failed = await setup('interest', makeFetch(), db);
+    await assert.rejects(() => failed.task.run(), /部分书影音标记获取失败/);
+    assert.deepEqual(await db.interest.get(7), old, 'failed batch must roll back deleted primary key');
+    assert.equal(await db.interest.get(8), undefined);
+    assert.equal(await db.interest.get(9), undefined);
+    assert.equal(txCount, 1);
+    assert.equal(bulkPutCalls, 1);
+
+    txCount = 0;
+    bulkPutCalls = 0;
+    const ok = await setup('interest', makeFetch(), db);
+    await ok.task.run();
+    assert.equal(await db.interest.get(7), undefined);
+    assert.equal((await db.interest.get(8)).history[1].id, 7);
+    assert.equal((await db.interest.get(9)).subject, 1001);
+    assert.equal(txCount, 1, 'entire page must commit in one rw transaction');
+    assert.equal(bulkPutCalls, 1);
+});
+await check('batch: board deduplicates intra-page IDs, preserves existing rows, and uses one rw transaction per page', async () => {
+    const db = storage([{table: 'board', version: 1, lastId: 1}]);
+    await db.board.put({id: 5, sender: {name: 'Original'}, message: 'original-body', sendTime: '2026-01-01'});
+    let boardTx = 0;
+    let bulkAddCalls = 0;
+    const origTx = db.transaction;
+    const origBulkAdd = db.board.bulkAdd;
+    db.transaction = async (mode, target, execute) => {
+        if (target === db.board) boardTx++;
+        return await origTx(mode, target, execute);
+    };
+    db.board.bulkAdd = async items => {
+        bulkAddCalls++;
+        return await origBulkAdd(items);
+    };
+    const pageHtml = `<div id="comments">
+        <div class="comment-item" data-cid="7"><a>First</a>    first-7<span class="pl">2026-10-01 10:00:00</span></div>
+        <div class="comment-item" data-cid="7"><a>Dup</a>    dup-7<span class="pl">2026-10-01 10:01:00</span></div>
+        <div class="comment-item" data-cid="5"><a>Overwrite</a>    new-5<span class="pl">2026-10-01 09:00:00</span></div>
+        <div class="comment-item" data-cid="6"><a>Second</a>    msg-6<span class="pl">2026-10-01 09:30:00</span></div>
+    </div>`;
+    const {task} = await setup('board', async () => html(pageHtml), db);
+    await task.run();
+    assert.equal(boardTx, 1);
+    assert.equal(bulkAddCalls, 1);
+    assert.equal((await db.board.get(5)).message, 'original-body', 'existing board row must not be overwritten');
+    assert.equal((await db.board.get(7)).message, 'first-7', 'intra-page duplicate must keep first occurrence');
+    assert.equal((await db.board.get(6)).message, 'msg-6');
 });
 await check('status: incremental run skips fulltext fetch for stored long statuses, advances cursor, and fails on new fulltext error', async () => {
     const db = storage([{table: 'status', version: 1, lastId: ''}]);

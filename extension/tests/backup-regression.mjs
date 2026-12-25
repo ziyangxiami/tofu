@@ -41,8 +41,11 @@ await task.evaluate();
 const validation = new vm.SourceTextModule(source('tasks/_validation.js'), {context});
 await validation.link(specifier => ({'../services/TaskError.js': taskError})[specifier]);
 await validation.evaluate();
+const batch = new vm.SourceTextModule(source('tasks/_batch.js'), {context});
+await batch.link(() => {});
+await batch.evaluate();
 const imports = {'../services/Task.js': task, '../services/TaskError.js': taskError,
-    '../services/diagnostics.js': diagnostics, './_validation.js': validation};
+    '../services/diagnostics.js': diagnostics, './_validation.js': validation, './_batch.js': batch};
 const taskModules = new Map();
 async function loadTask(filename) {
     const module = new vm.SourceTextModule(source(filename), {context});
