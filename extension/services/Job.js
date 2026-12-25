@@ -474,19 +474,28 @@ export default class Job extends EventTarget {
         };
     }
 
+    static slimCheckpoint(checkpoint) {
+        return checkpoint && typeof checkpoint === 'object' && checkpoint.kind
+            ? {kind: checkpoint.kind}
+            : null;
+    }
+
     toPublicJSON() {
         const json = this.toJSON();
         delete json._session;
         json.tasks = (json.tasks || []).map(task => {
+            if (!task || typeof task !== 'object') return task;
             const copy = {...task};
             delete copy.session;
             delete copy.targetUser;
+            copy.checkpoint = Job.slimCheckpoint(copy.checkpoint);
             return copy;
         });
-        if (json._currentTask) {
+        if (json._currentTask && typeof json._currentTask === 'object') {
             json._currentTask = {...json._currentTask};
             delete json._currentTask.session;
             delete json._currentTask.targetUser;
+            json._currentTask.checkpoint = Job.slimCheckpoint(json._currentTask.checkpoint);
         }
         return json;
     }

@@ -438,4 +438,209 @@ assert.equal(filesCalls, 1, 'retry must re-run Files after upstream Photo task')
     assert.equal(pacedSvc._currentJob._pacing.adaptive, true);
 }
 
+// Slim public checkpoints vs full internal checkpoints (toPublicJSON, sanitizeJob, toJSON, _lastJob retry).
+{
+    const checkpointJob = new RealJob(service1, null, null, false);
+    checkpointJob._id = 77;
+    checkpointJob._session = {userId: 42, cookies: {dbcl2: 'SECRET_COOKIE', ck: 'SECRET_CK'}};
+    const RealTask = realTaskMod.namespace.default;
+    class InterestStub extends RealTask { get name() { return '书/影/音/游'; } }
+    class AnnotationStub extends RealTask { get name() { return '读书笔记'; } }
+    class MigrationStub extends RealTask { get name() { return '迁移'; } }
+    class CursorOnlyStub extends RealTask { get name() { return '日记'; } }
+
+    const t1 = new InterestStub();
+    t1.init(() => {}, service1.logger, 77, checkpointJob._session, null, {id: 42}, false);
+    t1.checkpoint = {kind: 'interest-web', webSeen: ['1001', '1002', '1003'], cursor: 30};
+    const t2 = new AnnotationStub();
+    t2.init(() => {}, service1.logger, 77, checkpointJob._session, null, {id: 42}, false);
+    t2.checkpoint = {kind: 'annotation-web', visited: ['a1', 'a2'], nextUrl: 'https://douban.com/p2'};
+    const t3 = new MigrationStub();
+    t3.init(() => {}, service1.logger, 77, checkpointJob._session, null, {id: 42}, false);
+    t3.checkpoint = {kind: 'migration-v1', receipts: {r1: true, r2: true}};
+    const t4 = new CursorOnlyStub();
+    t4.init(() => {}, service1.logger, 77, checkpointJob._session, null, {id: 42}, false);
+    t4.checkpoint = {offset: 90};
+
+    for (const t of [t1, t2, t3, t4]) checkpointJob.addTask(t);
+    checkpointJob._currentTask = t2;
+
+    const pub = JSON.parse(JSON.stringify(checkpointJob.toPublicJSON()));
+    assert.equal(pub._session, undefined);
+    assert.deepEqual(pub.tasks.map(t => t.checkpoint), [
+        {kind: 'interest-web'},
+        {kind: 'annotation-web'},
+        {kind: 'migration-v1'},
+        null,
+    ]);
+    assert.deepEqual(pub._currentTask.checkpoint, {kind: 'annotation-web'});
+    const pubStr = JSON.stringify(pub);
+    assert(!pubStr.includes('webSeen') && !pubStr.includes('visited') && !pubStr.includes('receipts') && !pubStr.includes('SECRET_'));
+
+    // Service.sanitizeJob on a plain-object job also slims checkpoints and strips credentials.
+    const raw = JSON.parse(JSON.stringify(checkpointJob.toJSON()));
+    assert.deepEqual(raw.tasks[0].checkpoint.webSeen, ['1001', '1002', '1003']);
+    assert.deepEqual(raw.tasks[1].checkpoint.visited, ['a1', 'a2']);
+    assert.deepEqual(raw.tasks[2].checkpoint.receipts, {r1: true, r2: true});
+    assert.equal(raw.tasks[3].checkpoint.offset, 90);
+    assert.deepEqual(raw._currentTask.checkpoint.visited, ['a1', 'a2']);
+
+    const sanitized = JSON.parse(JSON.stringify(Service.sanitizeJob(raw)));
+    assert.equal(sanitized._session, undefined);
+    assert.equal(sanitized.tasks[0].session, undefined);
+    assert.equal(sanitized.tasks[0].targetUser, undefined);
+    assert.deepEqual(sanitized.tasks.map(t => t.checkpoint), [
+        {kind: 'interest-web'},
+        {kind: 'annotation-web'},
+        {kind: 'migration-v1'},
+        null,
+    ]);
+    assert.deepEqual(sanitized._currentTask.checkpoint, {kind: 'annotation-web'});
+
+    // Service.startup() populates _lastJob with full checkpoints (and no cookies) so retryLastJob() restores them.
+    let restoredCheckpoint = null;
+    const retryDeser = synthetic({taskFromJSON: t => ({
+        name: t.name,
+        constructor: {name: t.taskType},
+        checkpoint: t.checkpoint,
+        init() {},
+        async run() { restoredCheckpoint = this.checkpoint; },
+        toJSON() { return {...t, checkpoint: this.checkpoint}; },
+    })});
+    const retryStorage = synthetic({default: class Storage {
+        constructor() {
+            this.global = {open: async () => {}, close() {}, account: {get: async ({userId}) => ({userId}), put: async () => {}}, job: {add: async () => 1}};
+            this.local = {open: async () => {}, close() {}, table: () => ({get: async () => null, put: async () => {}})};
+        }
+        async createTaskSnapshot() { return null; }
+        async markAccountPublished() {}
+    }});
+    const retryJobMod = new vm.SourceTextModule(source('services/Job.js'), {context});
+    await retryJobMod.link(s => ({
+        '../service.js': module, './Task.js': realTaskMod, './TaskError.js': realTaskError,
+        './AsyncBlockingQueue.js': queueModule, '../storage.js': retryStorage,
+        './task_deserialize.js': retryDeser, './diagnostics.js': diagnostics,
+    })[s]);
+    await retryJobMod.evaluate();
+    const RetryJob = retryJobMod.namespace.default;
+    const retrySvcMod = new vm.SourceTextModule(source('service.js'), {context});
+    await retrySvcMod.link(specifier => ({
+        './settings.js': settings, './services/Job.js': retryJobMod,
+        './services/AsyncBlockingQueue.js': queueModule,
+        './services/StateChangeEvent.js': eventModule,
+        './services/Logger.js': loggerModule,
+        './services/diagnostics.js': diagnostics,
+        './storage.js': retryStorage,
+        './tasks/migrate/MigrationTask.js': migrationHelpers,
+    })[specifier] || defaults);
+    await retrySvcMod.evaluate();
+    const RetryService = retrySvcMod.namespace.default;
+    const retrySvc = new RetryService();
+    retrySvc.saveState = async () => {};
+    RetryService._instance = retrySvc;
+    RetryService.getInstance = async () => retrySvc;
+    RetryJob.prototype.checkin = async function () { return this._session = {userId: 5, cookies: {dbcl2: 'SECRET_LIVE'}, userInfo: {id: 5}}; };
+    RetryService.startup();
+
+    let failOnce = true;
+    const failingJob = new RetryJob(retrySvc, null, null, false);
+    failingJob.addTask({
+        name: '书/影/音/游',
+        constructor: {name: 'Interest'},
+        checkpoint: {kind: 'interest-web', webSeen: ['s1', 's2']},
+        init() {},
+        async run() {
+            if (failOnce) {
+                failOnce = false;
+                throw new Error('429 rate limited');
+            }
+        },
+        toJSON() {
+            return {
+                name: '书/影/音/游',
+                taskType: 'Interest',
+                session: {cookies: {dbcl2: 'SECRET_TASK'}},
+                targetUser: {id: 5},
+                checkpoint: this.checkpoint,
+            };
+        },
+    });
+    retrySvc._jobQueue.enqueue(failingJob);
+    await retrySvc.start();
+    for (let i = 0; i < 40 && retrySvc._status !== RetryService.STATE_STOPPED; i++) await tick();
+
+    assert(retrySvc._lastJob, 'completed job with failure must populate _lastJob');
+    assert(!JSON.stringify(retrySvc._lastJob).includes('SECRET_'), '_lastJob must strip session cookies and task.session');
+    assert.deepEqual(JSON.parse(JSON.stringify(retrySvc._lastJob.tasks[0].checkpoint)), {kind: 'interest-web', webSeen: ['s1', 's2']});
+    assert.deepEqual(JSON.parse(JSON.stringify(retrySvc.displayJob.tasks[0].checkpoint)), {kind: 'interest-web'});
+    assert.equal(retrySvc.displayJob._session, undefined);
+
+    assert.equal(await retrySvc.retryLastJob(), true);
+    for (let i = 0; i < 40 && retrySvc._status !== RetryService.STATE_STOPPED; i++) await tick();
+    assert.deepEqual(JSON.parse(JSON.stringify(restoredCheckpoint)), {kind: 'interest-web', webSeen: ['s1', 's2']},
+        'retryLastJob must restore full task checkpoint');
+}
+
+// Zero-port dispatchEvent guard and coalesced progress broadcasts with flush on statechange/cancel.
+{
+    let stringifyCount = 0;
+    const origJSON = context.JSON;
+    context.JSON = {
+        parse: (...args) => JSON.parse(...args),
+        stringify: (...args) => { stringifyCount++; return JSON.stringify(...args); },
+    };
+    const evtSvc = new Service();
+    evtSvc._progressBroadcastDelay = 25;
+    let broadcastCount = 0;
+    const origBroadcast = evtSvc.broadcast.bind(evtSvc);
+    evtSvc.broadcast = msg => { broadcastCount++; return origBroadcast(msg); };
+
+    // With zero connected ports, internal listeners still fire, while JSON.stringify and broadcast are skipped.
+    let internalFired = 0;
+    evtSvc.addEventListener('log', () => { internalFired++; });
+    evtSvc.addEventListener('progress', () => { internalFired++; });
+    evtSvc.dispatchEvent(new CustomEvent('log', {detail: {msg: 'hello'}}));
+    evtSvc.dispatchEvent(new Event('progress'));
+    assert.equal(internalFired, 2, 'super.dispatchEvent must still fire internal listeners with zero ports');
+    assert.equal(stringifyCount, 0, 'zero-port dispatchEvent must skip JSON.stringify');
+    assert.equal(broadcastCount, 0, 'zero-port dispatchEvent must skip broadcast');
+
+    // With a connected port, rapid progress bursts coalesce into one trailing broadcast.
+    const received = [];
+    const uiPort = {
+        name: 'options',
+        sender: {tab: {id: 99, windowId: 1}},
+        onMessage: signal(),
+        onDisconnect: signal(),
+        postMessage: msg => received.push(msg),
+    };
+    evtSvc.onConnect(uiPort);
+    for (let i = 0; i < 10; i++) {
+        evtSvc.dispatchEvent(new Event('progress'));
+    }
+    assert.equal(received.length, 0, 'rapid progress events must be coalesced on a trailing timer');
+    await new Promise(resolve => setTimeout(resolve, 60));
+    assert.equal(received.length, 1, 'coalesced progress burst must deliver one trailing broadcast');
+    assert.equal(received[0].type, 'progress');
+
+    // A statechange flushes any pending progress broadcast immediately without waiting for the timer.
+    received.length = 0;
+    evtSvc.dispatchEvent(new Event('progress'));
+    assert.equal(received.length, 0);
+    const StateChangeEvent = eventModule.namespace.default;
+    evtSvc.dispatchEvent(new StateChangeEvent(Service.STATE_RUNNING, Service.STATE_STOPPED));
+    assert.equal(received.length, 2, 'statechange must flush pending progress immediately before statechange');
+    assert.equal(received[0].type, 'progress');
+    assert.equal(received[1].type, 'statechange');
+
+    // Disconnecting the last port cancels any pending coalesced progress timer.
+    received.length = 0;
+    evtSvc.dispatchEvent(new Event('progress'));
+    uiPort.onDisconnect.emit(uiPort);
+    await new Promise(resolve => setTimeout(resolve, 60));
+    assert.equal(received.length, 0, 'disconnecting all ports must cancel pending progress timer');
+
+    context.JSON = origJSON;
+}
+
 console.log('Service retry, cancel, credential stripping and Job roundtrip passed.');
