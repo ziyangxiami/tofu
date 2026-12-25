@@ -19,7 +19,10 @@ synthetic('settings.js', {TASK_FILES_SETTINGS: {}, default: {
     async load() { return {cloudName: 'test-cloud'}; },
     apply(target, settings) { Object.assign(target, settings); },
 }});
-synthetic('services/diagnostics.js', {recordDiagnostic: async () => {}});
+const diagnosticEvents = [];
+synthetic('services/diagnostics.js', {recordDiagnostic: async (runId, event, details) => {
+    diagnosticEvents.push({runId, event, details: clone(details)});
+}});
 async function load(path) {
     const absolute = resolve(root, path);
     if (modules.has(absolute)) return modules.get(absolute);
@@ -412,6 +415,117 @@ await check('doumail: wrapped HTML fragments save messages and preserve dates ac
     assert.equal((await db.doumail.get(22)).datetime, '2026-10-16 12:30');
     assert.equal(db.doumailContact.rows.size, 1);
 });
+for (const [label, moreValue] of [['undefined', undefined], ['null', null], ['empty string', ''], ['string false', 'false']]) {
+    await check(`doumail: treats json.more=${label} as no more pages`, async () => {
+        let requests = 0;
+        const {task, db} = await setup('doumail', async (_url, init) => {
+            if (init?.method !== 'POST') return html(mailContacts);
+            requests++;
+            const payload = {html: '<div class="chat" data="31"><div class="content">Only page</div></div>'};
+            if (moreValue !== undefined) payload.more = moreValue;
+            return json(payload);
+        });
+        await task.run();
+        assert.equal(requests, 1);
+        assert.equal(db.doumail.rows.size, 1);
+        assert.equal(db.doumailContact.rows.size, 1);
+        assert.equal(task.completion, 1);
+        assert.equal(task.total, 1);
+    });
+}
+for (const [label, moreValue] of [['positive integer 20', 20], ['string true', 'true'], ['positive integer string', '20']]) {
+    await check(`doumail: treats json.more=${label} as having more pages`, async () => {
+        let requests = 0;
+        const {task, db} = await setup('doumail', async (_url, init) => {
+            if (init?.method !== 'POST') return html(mailContacts);
+            requests++;
+            return json({
+                more: requests === 1 ? moreValue : false,
+                html: `<div class="chat" data="${40 + requests}"><div class="content">Page ${requests}</div></div>`,
+            });
+        });
+        await task.run();
+        assert.equal(requests, 2);
+        assert.equal(db.doumail.rows.size, 2);
+        assert.equal(db.doumailContact.rows.size, 1);
+        assert.equal(task.completion, 1);
+        assert.equal(task.total, 1);
+    });
+}
+const twoMailContacts = '<div class="doumail-list"><ul>' +
+    '<li><span class="operations"><a class="post_link report" data-id="10" data-sname="失效会话"></a></span><div class="title"><a class="url" href="https://www.douban.com/doumail/10/"></a></div></li>' +
+    '<li><span class="operations"><a class="post_link report" data-id="11" data-sname="正常联系人"></a></span><div class="title"><a class="url" href="https://www.douban.com/doumail/11/"></a></div></li>' +
+    '</ul></div>';
+await check('doumail: skips a contact returning json.err and saves remaining valid contacts', async () => {
+    const warnings = [];
+    const {task, db} = await setup('doumail', async (_url, init) => {
+        if (init?.method !== 'POST') return html(twoMailContacts);
+        const targetId = init.body.get('target_id');
+        if (targetId === '10') return json({err: 'contact_unavailable', more: false, html: ''});
+        return json({more: false, html: '<div class="chat" data="110"><div class="content">Saved message</div></div>'});
+    });
+    task.logger = {debug() {}, warning: msg => warnings.push(msg), error() {}};
+    await task.run();
+    assert.equal(db.doumailContact.rows.size, 1);
+    assert.equal(await db.doumailContact.get(10), undefined);
+    assert.equal((await db.doumailContact.get(11)).id, 11);
+    assert.equal((await db.doumail.get(110)).content, 'Saved message');
+    assert.equal(task.completion, 1);
+    assert.equal(task.total, 1);
+    assert(warnings.some(m => m.includes('失效会话')));
+    assert(warnings.some(m => m.includes('跳过 1 个会话') && m.includes('已保存 1 个有效会话')));
+    assert.match(task.warning, /跳过 1 个会话.*已保存 1 个有效会话/);
+});
+await check('doumail: skips a contact failing on page 2 without leaving orphan messages from page 1', async () => {
+    const warnings = [];
+    const {task, db} = await setup('doumail', async (_url, init) => {
+        if (init?.method !== 'POST') return html(twoMailContacts);
+        const targetId = init.body.get('target_id');
+        const start = init.body.get('start');
+        if (targetId === '10' && start === '0') {
+            return json({more: true, html: '<div class="chat" data="101"><div class="content">Page 1 orphan</div></div>'});
+        }
+        if (targetId === '10') {
+            return json({err: 'contact_unavailable', more: false, html: ''});
+        }
+        return json({more: false, html: '<div class="chat" data="111"><div class="content">Saved message</div></div>'});
+    });
+    task.logger = {debug() {}, warning: msg => warnings.push(msg), error() {}};
+    await task.run();
+    assert.equal(await db.doumailContact.get(10), undefined);
+    assert.equal(await db.doumail.get(101), undefined);
+    assert.equal((await db.doumailContact.get(11)).id, 11);
+    assert.equal((await db.doumail.get(111)).content, 'Saved message');
+    assert.equal(db.doumail.rows.size, 1);
+    assert.match(task.warning, /跳过 1 个会话.*已保存 1 个有效会话/);
+});
+await check('doumail: fails closed when every contact returns json.err', async () => {
+    const {task, db} = await setup('doumail', async (_url, init) => {
+        if (init?.method !== 'POST') return html(twoMailContacts);
+        return json({err: 'denied', more: false, html: ''});
+    });
+    await assert.rejects(() => task.run(), /豆邮接口返回错误或无效内容/);
+    assert.equal(db.doumailContact.rows.size, 0);
+    assert.equal(task.completion, 0);
+});
+for (const [label, payload] of [
+    ['null payload', null],
+    ['array payload', []],
+    ['non-string html', {more: false, html: null}],
+    ['negative more', {more: -1, html: ''}],
+    ['NaN more', {more: Number.NaN, html: ''}],
+    ['object more', {more: {}, html: ''}],
+    ['invalid string more', {more: 'yes', html: ''}],
+]) {
+    await check(`doumail: rejects invalid loadmore payload (${label})`, async () => {
+        const {task, db} = await setup('doumail', async (_url, init) => {
+            if (init?.method !== 'POST') return html(mailContacts);
+            return {status: 200, json: async () => payload};
+        });
+        await assert.rejects(() => task.run(), /豆邮接口返回错误或无效内容/);
+        assert.equal(db.doumailContact.rows.size, 0);
+    });
+}
 await check('HTML pagination rejects invalid totalPage instead of silently stopping after page one', async () => {
     const helper = await load('tasks/_validation.js');
     const parser = await load('services/html_parser.js');
@@ -479,6 +593,64 @@ await check('photo: skips unresolvable special album with warning and publishes 
     assert(warnings.some(m => m.includes('广播相册')));
     assert(warnings.some(m => m.includes('跳过 1 个')));
 });
+await check('photo: default-only system album succeeds with zero saved albums and publishes version', async () => {
+    const warnings = [];
+    const db = storage([{table: 'photo', version: 1}]);
+    let requests = 0;
+    const {task} = await setup('photo', async () => {
+        requests++;
+        return json({
+            total: 1,
+            photo_albums: [
+                {id: 'default', title: '广播相册', url: 'https://www.douban.com/people/1/photos', photos_count: 0},
+            ],
+        });
+    }, db);
+    task.logger = {debug() {}, warning: msg => warnings.push(msg), error() {}};
+    await task.run();
+    assert.equal(requests, 1);
+    assert.equal(db.album.rows.size, 0);
+    assert.equal(db.photo.rows.size, 0);
+    assert.equal((await db.version.get('photo')).version, 2);
+    assert.equal(task.completion, 0);
+    assert.equal(task.total, 0);
+    assert(warnings.some(m => m.includes('广播相册')));
+    assert(warnings.some(m => m.includes('跳过 1 个')));
+});
+await check('photo: known system album variants succeed with zero saved albums', async () => {
+    for (const album of [
+        {id: 'status', title: '广播相册', url: 'https://m.douban.com/mine/photos'},
+        {id: 'broadcast', title: '默认相册'},
+        {id: 'sys_default', title: '默认相册', is_default: true},
+    ]) {
+        const db = storage([{table: 'photo', version: 1}]);
+        const {task} = await setup('photo', async () => json({total: 1, photo_albums: [album]}), db);
+        await task.run();
+        assert.equal(db.album.rows.size, 0);
+        assert.equal((await db.version.get('photo')).version, 2);
+        assert.equal(task.completion, 0);
+        assert.equal(task.total, 0);
+    }
+});
+for (const album of [
+    {id: 'unknown', url: 'https://www.douban.com/photos/album/invalid/'},
+    {id: 'default', url: 'https://www.douban.com/photos/album/invalid/'},
+    {id: 'unknown', url: 'https://www.douban.com/photo_album/invalid/'},
+    {id: 'default', url: 'https://example.com/people/1/photos'},
+    {id: 'unknown', url: 'https://example.com/photos/album/10/'},
+    {id: 'unknown'},
+    {is_default: true, url: 'https://www.douban.com/people/1/photos'},
+]) {
+    await check('photo: unrecognized or malformed non-numeric album still fails and preserves version', async () => {
+        const db = storage([{table: 'photo', version: 1}]);
+        const old = {id: 10, version: 1, album: {title: 'saved'}};
+        await db.album.put(old);
+        const {task} = await setup('photo', async () => json({total: 1, photo_albums: [album]}), db);
+        await assert.rejects(() => task.run(), /相册缺少有效 ID/);
+        assert.deepEqual(await db.album.get(10), old);
+        assert.equal((await db.version.get('photo')).version, 1);
+    });
+}
 for (const url of ['https://example.com/photos/album/10/', 'https://www.douban.com/people/10/photos',
     'https://www.douban.com/photos/album/0/', 'https://www.douban.com/photos/album/9007199254740992/']) {
     await check('photo: an unresolvable ID fails without guessing or publishing a new version', async () => {
@@ -870,5 +1042,177 @@ await check('status: web fallback parses reading-note activity, card title, exce
     assert(saved.card.url.includes('/topic/508745581/'));
     assert.equal(saved.card.subtitle, '后五百岁浴室丘墟...');
     assert.equal(saved.create_time, '2026-12-15 05:16:05');
+});
+await check('note: transient empty page recovers on same offset and records note.api diagnostics', async () => {
+    diagnosticEvents.length = 0;
+    const apiStarts = [];
+    const {task, db} = await setup('note', async url => {
+        if (url.includes('/rexxar/')) {
+            const start = Number(new URL(url).searchParams.get('start'));
+            apiStarts.push(start);
+            return json({
+                total: 1,
+                notes: apiStarts.length === 1 ? [] : [{id: '10', url: 'https://www.douban.com/note/10/', update_time: 'new'}],
+            });
+        }
+        return html('<div id="link-report"><div class="note">Recovered note</div></div>');
+    });
+    task.diagnosticRunId = 'note-empty-recover';
+    await task.run();
+    assert.deepEqual(apiStarts, [0, 0]);
+    assert.equal((await db.note.get(10)).note.fulltext, 'Recovered note');
+    assert.equal(task.completion, 1);
+    assert.equal((await db.version.get('note')).version, 2);
+    const noteEvents = diagnosticEvents.filter(e => e.event === 'note.api');
+    assert.equal(noteEvents.length, 2);
+    assert.equal(noteEvents[0].runId, 'note-empty-recover');
+    assert.deepEqual(noteEvents[0].details, {
+        task: 'Note', status: 200, pages: 1, attempt: 1, apiTotal: 1, count: 0, reason: 'empty_response', isOther: false,
+    });
+    assert.deepEqual(noteEvents[1].details, {
+        task: 'Note', status: 200, pages: 1, attempt: 2, apiTotal: 1, count: 1, isOther: false,
+    });
+});
+await check('note: transient non-auth json.code recovers on same offset and records note.api diagnostics', async () => {
+    diagnosticEvents.length = 0;
+    const apiStarts = [];
+    const {task, db} = await setup('note', async url => {
+        if (url.includes('/rexxar/')) {
+            const start = Number(new URL(url).searchParams.get('start'));
+            apiStarts.push(start);
+            return apiStarts.length === 1 ?
+                json({code: 112, msg: 'rate_limit_exceeded'}) :
+                json({total: 1, notes: [{id: '20', url: 'https://www.douban.com/note/20/', update_time: 'new'}]});
+        }
+        return html('<div id="link-report"><div class="note">Recovered after code</div></div>');
+    });
+    task.diagnosticRunId = 'note-code-recover';
+    await task.run();
+    assert.deepEqual(apiStarts, [0, 0]);
+    assert.equal((await db.note.get(20)).note.fulltext, 'Recovered after code');
+    assert.equal((await db.version.get('note')).version, 2);
+    const noteEvents = diagnosticEvents.filter(e => e.event === 'note.api');
+    assert.equal(noteEvents.length, 2);
+    assert.deepEqual(noteEvents[0].details, {
+        task: 'Note', status: 200, pages: 1, attempt: 1, reason: 'invalid_response', isOther: false,
+    });
+    assert.deepEqual(noteEvents[1].details, {
+        task: 'Note', status: 200, pages: 1, attempt: 2, apiTotal: 1, count: 1, isOther: false,
+    });
+});
+await check('note: repeated empty page fails after one retry and preserves old published version', async () => {
+    diagnosticEvents.length = 0;
+    const db = storage([{table: 'note', version: 1}]);
+    const old = {id: 10, version: 1, note: {fulltext: 'Old note', update_time: 'old'}};
+    await db.note.put(old);
+    const apiStarts = [];
+    const {task} = await setup('note', async url => {
+        const start = Number(new URL(url).searchParams.get('start'));
+        apiStarts.push(start);
+        return json({total: 52, notes: []});
+    }, db);
+    task.diagnosticRunId = 'note-empty-fail';
+    await assert.rejects(() => task.run(), /分页内容缺失/);
+    assert.deepEqual(apiStarts, [0, 0]);
+    assert.deepEqual(await db.note.get(10), old);
+    assert.equal((await db.version.get('note')).version, 1);
+    const noteEvents = diagnosticEvents.filter(e => e.event === 'note.api');
+    assert.equal(noteEvents.length, 2);
+    assert.equal(noteEvents[0].details.attempt, 1);
+    assert.equal(noteEvents[0].details.reason, 'empty_response');
+    assert.equal(noteEvents[1].details.attempt, 2);
+    assert.equal(noteEvents[1].details.reason, 'empty_response');
+});
+for (const code of [401, 403]) {
+    await check(`note: auth error code ${code} fails immediately on attempt 1 without retry`, async () => {
+        diagnosticEvents.length = 0;
+        const db = storage([{table: 'note', version: 1}]);
+        let requests = 0;
+        const {task} = await setup('note', async () => {
+            requests++;
+            return json({code});
+        }, db);
+        task.diagnosticRunId = `note-auth-${code}`;
+        await assert.rejects(() => task.run(), /接口响应格式错误/);
+        assert.equal(requests, 1);
+        assert.equal((await db.version.get('note')).version, 1);
+        const noteEvents = diagnosticEvents.filter(e => e.event === 'note.api');
+        assert.equal(noteEvents.length, 1);
+        assert.equal(noteEvents[0].details.attempt, 1);
+        assert.equal(noteEvents[0].details.reason, 'invalid_response');
+    });
+}
+await check('note: confirmed empty account succeeds on attempt 1 without retry', async () => {
+    diagnosticEvents.length = 0;
+    let apiRequests = 0;
+    const {task, db} = await setup('note', async url => {
+        if (url.includes('/rexxar/')) {
+            apiRequests++;
+            return json({total: 0, notes: []});
+        }
+        return html('<div class="note-list"></div>');
+    });
+    task.diagnosticRunId = 'note-empty-account';
+    await task.run();
+    assert.equal(apiRequests, 1);
+    assert.equal(task.total, 0);
+    assert.equal(task.completion, 0);
+    assert.equal((await db.version.get('note')).version, 2);
+    const noteEvents = diagnosticEvents.filter(e => e.event === 'note.api');
+    assert.equal(noteEvents.length, 1);
+    assert.deepEqual(noteEvents[0].details, {
+        task: 'Note', status: 200, pages: 1, attempt: 1, apiTotal: 0, count: 0, isOther: false,
+    });
+});
+await check('diagnostics: note.api event is registered and persists only allowed keys', async () => {
+    const store = {};
+    const diagContext = vm.createContext({
+        console,
+        crypto,
+        chrome: {
+            storage: {
+                local: {
+                    async get(key) { return {[key]: store[key]}; },
+                    async set(obj) { Object.assign(store, obj); },
+                },
+            },
+            runtime: {
+                getManifest() { return {version: '0.0.0-test'}; },
+            },
+        },
+    });
+    const diagPath = resolve(root, 'services/diagnostics.js');
+    const diagModule = new vm.SourceTextModule(readFileSync(diagPath, 'utf8'), {context: diagContext, identifier: diagPath});
+    await diagModule.link(() => { throw new Error('unexpected import'); });
+    await diagModule.evaluate();
+    const {recordDiagnostic, getDiagnosticReport} = diagModule.namespace;
+    await recordDiagnostic('note-diag-run', 'note.api', {
+        task: 'Note',
+        status: 200,
+        pages: 2,
+        attempt: 1,
+        apiTotal: 52,
+        count: 0,
+        reason: 'empty_response',
+        isOther: false,
+        url: 'https://m.douban.com/rexxar/api/v2/user/123/notes?ck=secret',
+        cookie: 'dbcl2=secret',
+        body: 'private note body',
+    });
+    const report = await getDiagnosticReport();
+    assert.equal(report.entries.length, 1);
+    const entry = report.entries[0];
+    assert.equal(entry.event, 'note.api');
+    assert.equal(entry.task, 'Note');
+    assert.equal(entry.status, 200);
+    assert.equal(entry.pages, 2);
+    assert.equal(entry.attempt, 1);
+    assert.equal(entry.apiTotal, 52);
+    assert.equal(entry.count, 0);
+    assert.equal(entry.reason, 'empty_response');
+    assert.equal(entry.isOther, false);
+    assert.equal(entry.url, undefined);
+    assert.equal(entry.cookie, undefined);
+    assert.equal(entry.body, undefined);
 });
 console.log(`task audit regression: ${checks} passed`);

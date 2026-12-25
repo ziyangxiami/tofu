@@ -214,4 +214,97 @@ assert.equal(streaming.frames.at(-1).job.tasks[0].completion, 6);
     assert(pacingEl.classes.has('is-hidden'));
 }
 
+// TaskProgressList renders non-fatal completion warnings as 完成（有跳过） and hides them on clean or failed tasks.
+{
+    const makeNode = () => {
+        const attrs = new Map();
+        const classes = new Set();
+        return {
+            textContent: '',
+            title: '',
+            hidden: false,
+            value: 0,
+            max: 1,
+            children: [],
+            classList: {
+                toggle(name, force) { force ? classes.add(name) : classes.delete(name); },
+                contains(name) { return classes.has(name); },
+            },
+            setAttribute(name, value) { attrs.set(name, String(value)); },
+            getAttribute(name) { return attrs.get(name); },
+            appendChild(child) { this.children.push(child); return child; },
+            remove() { this.removed = true; },
+        };
+    };
+    context.document = {
+        createElement() {
+            const tr = makeNode();
+            const parts = {
+                '.task-name': makeNode(),
+                progress: makeNode(),
+                '.task-progress-text': makeNode(),
+                '.task-error': Object.assign(makeNode(), {hidden: true}),
+                '.task-warning': Object.assign(makeNode(), {hidden: true}),
+            };
+            tr.querySelector = sel => parts[sel] || null;
+            return tr;
+        },
+    };
+    const TaskProgressList = progress.namespace.default;
+    const container = makeNode();
+    const list = new TaskProgressList(container);
+    const warningMsg = '部分豆列或条目缺少有效 ID（跳过 4 个无效豆列、0 条无效条目），已保存 6 个有效豆列。';
+
+    list.render({
+        tasks: [
+            {taskType: 'Doulist', name: '豆列', completion: 6, total: 10, warning: warningMsg},
+            {taskType: 'Note', name: '日记', completion: 5, total: 5, warning: null},
+        ],
+        completedTaskTypes: ['Doulist', 'Note'],
+        failedTasks: [],
+        finishedAt: Date.now(),
+    });
+    assert.equal(list.rows.length, 2);
+    const [doulistRow, noteRow] = list.rows;
+    assert.equal(doulistRow.name.textContent, '豆列 · 完成（有跳过）');
+    assert.equal(doulistRow.text.textContent, '6 / 10 · 60%');
+    assert.equal(doulistRow.warning.hidden, false);
+    assert.equal(doulistRow.warning.textContent, warningMsg);
+    assert.equal(doulistRow.error.hidden, true);
+    assert.equal(doulistRow.element.title, warningMsg);
+    assert.equal(doulistRow.bar.getAttribute('aria-valuetext'), `6 / 10 · 60%，${warningMsg}`);
+
+    assert.equal(noteRow.name.textContent, '日记 · 完成');
+    assert.equal(noteRow.warning.hidden, true);
+    assert.equal(noteRow.warning.textContent, '');
+    assert.equal(noteRow.element.title, '完成');
+
+    // Fatal failure takes precedence over warning and hides .task-warning.
+    list.render({
+        tasks: [{taskType: 'Doulist', name: '豆列', completion: 0, total: 10, warning: warningMsg}],
+        completedTaskTypes: [],
+        failedTasks: [{task: '豆列', error: 'TaskError: 部分豆列缺少有效 ID，无法完成保存'}],
+        finishedAt: Date.now(),
+    });
+    assert.equal(list.rows.length, 1);
+    assert.equal(list.rows[0].name.textContent, '豆列 · 失败');
+    assert.equal(list.rows[0].error.hidden, false);
+    assert.equal(list.rows[0].warning.hidden, true);
+    assert.equal(list.rows[0].warning.textContent, '');
+    assert.equal(list.rows[0].element.title, 'TaskError: 部分豆列缺少有效 ID，无法完成保存');
+
+    // Reusing the same row for a clean completed task clears previous warning/error.
+    list.render({
+        tasks: [{taskType: 'Doulist', name: '豆列', completion: 10, total: 10, warning: null}],
+        completedTaskTypes: ['Doulist'],
+        failedTasks: [],
+        finishedAt: Date.now(),
+    });
+    assert.equal(list.rows[0].name.textContent, '豆列 · 完成');
+    assert.equal(list.rows[0].error.hidden, true);
+    assert.equal(list.rows[0].warning.hidden, true);
+    assert.equal(list.rows[0].warning.textContent, '');
+    assert.equal(list.rows[0].element.title, '完成');
+}
+
 console.log('Service progress regression passed (numeric/unknown/empty progress, coalesced events, delayed RPC, stale snapshots, disconnect and recovery).');
