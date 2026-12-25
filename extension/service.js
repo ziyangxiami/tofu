@@ -905,8 +905,19 @@ export default class Service extends EventTarget {
         let requestCount = 0;
         let requestChain = Promise.resolve();
         const cancelError = () => Object.assign(new Error('任务已取消'), {name: 'TaskError'});
+        const getHostname = resource => {
+            const urlStr = typeof resource === 'string' ? resource : (resource?.url || '');
+            if (!urlStr) return '';
+            try {
+                return new URL(urlStr).hostname.toLowerCase();
+            } catch (_) {
+                return '';
+            }
+        };
+        const isCloudinaryBypass = (resource, continuous) =>
+            continuous === true && getHostname(resource) === 'api.cloudinary.com';
 
-        let executeFetch = async (resource, init, continuous, retries) => {
+        let executeFetch = async (resource, init, continuous, retries, bypassPacing = false) => {
             const method = String(init?.method ??
                 (typeof Request !== 'undefined' && Request.prototype.isPrototypeOf(resource) ? resource.method : 'GET'))
                 .toUpperCase();
@@ -919,49 +930,52 @@ export default class Service extends EventTarget {
             while (true) {
                 await service.continue();
                 if (isCancelled()) throw cancelError();
-                requestCount += 1;
-                let baseInterval = (service && typeof service.requestInterval === 'number') ? service.requestInterval : 1000;
-                const tasks = Array.isArray(service?._currentJob?.tasks) ? service._currentJob.tasks : [];
-                const estimatedItems = tasks.reduce((max, t) => Math.max(
-                    max,
-                    Number.isFinite(t?.total) ? t.total : 0,
-                    Number.isFinite(t?.completion) ? t.completion : 0
-                ), 0);
-                const expectedWebPages = isWebPage ? Math.ceil(estimatedItems / 15) : 0;
-                const pacing = Service.computePacing({
-                    baseInterval,
-                    adaptivePacing: service?.adaptivePacing !== false,
-                    estimatedItems,
-                    requestCount,
-                    isWebPage,
-                    expectedWebPages,
-                });
-                let interval = pacing.interval;
-                let delay = continuous ? 0 : lastRequest + interval - Date.now();
-                const coolingDown = delay > 0 && pacing.cooldown > 0;
-                if (service?._currentJob && typeof service._currentJob === 'object') {
-                    service._currentJob._pacing = {
-                        tier: pacing.tier,
-                        effectiveMs: pacing.effectiveBase,
-                        adaptive: pacing.active,
-                        coolingDown,
-                    };
-                    if (coolingDown) service.dispatchEvent(new Event('progress'));
-                }
-                if (delay > 0) {
-                    await Service.waitWithKeepAlive(delay);
-                    if (coolingDown && service?._currentJob && typeof service._currentJob === 'object') {
+                let interval = 0;
+                if (!bypassPacing) {
+                    requestCount += 1;
+                    let baseInterval = (service && typeof service.requestInterval === 'number') ? service.requestInterval : 1000;
+                    const tasks = Array.isArray(service?._currentJob?.tasks) ? service._currentJob.tasks : [];
+                    const estimatedItems = tasks.reduce((max, t) => Math.max(
+                        max,
+                        Number.isFinite(t?.total) ? t.total : 0,
+                        Number.isFinite(t?.completion) ? t.completion : 0
+                    ), 0);
+                    const expectedWebPages = isWebPage ? Math.ceil(estimatedItems / 15) : 0;
+                    const pacing = Service.computePacing({
+                        baseInterval,
+                        adaptivePacing: service?.adaptivePacing !== false,
+                        estimatedItems,
+                        requestCount,
+                        isWebPage,
+                        expectedWebPages,
+                    });
+                    interval = pacing.interval;
+                    let delay = continuous ? 0 : lastRequest + interval - Date.now();
+                    const coolingDown = delay > 0 && pacing.cooldown > 0;
+                    if (service?._currentJob && typeof service._currentJob === 'object') {
                         service._currentJob._pacing = {
                             tier: pacing.tier,
                             effectiveMs: pacing.effectiveBase,
                             adaptive: pacing.active,
-                            coolingDown: false,
+                            coolingDown,
                         };
-                        service.dispatchEvent(new Event('progress'));
+                        if (coolingDown) service.dispatchEvent(new Event('progress'));
                     }
-                    // The user may have stopped the service during a long wait.
-                    await service.continue();
-                    if (isCancelled()) throw cancelError();
+                    if (delay > 0) {
+                        await Service.waitWithKeepAlive(delay);
+                        if (coolingDown && service?._currentJob && typeof service._currentJob === 'object') {
+                            service._currentJob._pacing = {
+                                tier: pacing.tier,
+                                effectiveMs: pacing.effectiveBase,
+                                adaptive: pacing.active,
+                                coolingDown: false,
+                            };
+                            service.dispatchEvent(new Event('progress'));
+                        }
+                        // The user may have stopped the service during a long wait.
+                        await service.continue();
+                        if (isCancelled()) throw cancelError();
+                    }
                 }
 
                 try {
@@ -991,17 +1005,22 @@ export default class Service extends EventTarget {
                 } finally {
                     // Failed network attempts count toward the same interval;
                     // otherwise retries can hammer the site without a pause.
-                    lastRequest = Date.now();
+                    if (!bypassPacing) {
+                        lastRequest = Date.now();
+                    }
                 }
             }
         };
 
         return (resource, init = {}, continuous = false, retries = 2) => {
+            if (isCloudinaryBypass(resource, continuous)) {
+                return executeFetch(resource, init, continuous, retries, true);
+            }
             // All task workers share one chain so the configured interval applies
             // globally instead of allowing several requests to wake at once.
             let result = requestChain.then(
-                () => executeFetch(resource, init, continuous, retries),
-                () => executeFetch(resource, init, continuous, retries)
+                () => executeFetch(resource, init, continuous, retries, false),
+                () => executeFetch(resource, init, continuous, retries, false)
             );
             requestChain = result.catch(() => undefined);
             return result;

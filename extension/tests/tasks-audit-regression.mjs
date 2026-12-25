@@ -359,6 +359,208 @@ await check('files: local storage errors are not swallowed', async () => {
     db.files.add = async () => { throw Object.assign(new Error('full'), {name: 'QuotaExceededError'}); };
     await assert.rejects(() => task.addFile('https://example.com/a.jpg', [], {}, 'test'), /full/);
 });
+await check('files: extractImages preloads albums, pre-filters <img outside rw tx, deduplicates first-seen, and writes in one rw tx', async () => {
+    const db = storage();
+    let rwTxCount = 0;
+    let inRwTx = false;
+    db.transaction = async (mode, ...args) => {
+        const fn = args.at(-1);
+        if (String(mode).includes('rw')) {
+            rwTxCount++;
+            inRwTx = true;
+            try { return await fn(); } finally { inRwTx = false; }
+        }
+        return await fn();
+    };
+    for (const name of ['album', 'photo', 'note', 'review', 'annotation', 'status']) {
+        db[name].toArray = async () => [...db[name].rows.values()].map(clone);
+    }
+    let albumGetCalls = 0;
+    db.album.get = async () => { albumGetCalls++; return undefined; };
+    await db.album.put({id: 10, album: {title: '旅行/2026', description: 'desc', url: 'https://www.douban.com/photos/album/10/', cover_url: 'https://img.doubanio.com/dup.jpg'}});
+    await db.photo.put({id: 100, album: 10, photo: {description: 'p1', url: 'https://www.douban.com/photos/photo/100/', cover: 'https://img.doubanio.com/dup.jpg', raw: 'https://img.doubanio.com/p1-raw.jpg'}});
+    await db.photo.put({id: 101, album: 999, photo: {description: 'orphan', url: 'https://www.douban.com/photos/photo/101/', cover: '', raw: 'https://img.doubanio.com/orphan-raw.jpg'}});
+    await db.note.put({id: 1, note: {title: 'Plain Note', abstract: 'a', url: 'https://www.douban.com/note/1/', fulltext: '<p>No images here</p>'}});
+    await db.note.put({id: 2, note: {title: 'Pic Note', abstract: 'b', url: 'https://www.douban.com/note/2/', fulltext: '<p><IMG src="https://img.doubanio.com/note-img.jpg"></p>'}});
+    await db.review.put({id: 3, review: {title: 'Plain Review', abstract: 'c', url: 'https://book.douban.com/review/3/', fulltext: 'text only'}});
+    await db.annotation.put({id: 4, annotation: {title: 'Pic Ann', abstract: 'd', url: 'https://book.douban.com/annotation/4/', fulltext: '<div><img src="https://img.doubanio.com/ann-img.jpg"></div>'}});
+    await db.status.put({id: 5, status: {sharing_url: 'https://www.douban.com/people/1/status/5/', images: [{large: {url: 'https://img.doubanio.com/dup.jpg'}, normal: {url: 'https://img.doubanio.com/st-n.jpg'}}]}});
+
+    // Use url-keyed files table to verify ConstraintError on existing rows and first-seen dedup
+    const existingUrls = new Set(['https://img.doubanio.com/ann-img.jpg']);
+    const added = [];
+    db.files.add = async row => {
+        assert.equal(inRwTx, true, 'files.add must run inside rw transaction');
+        if (existingUrls.has(row.url)) throw Object.assign(new Error('dup'), {name: 'ConstraintError'});
+        existingUrls.add(row.url);
+        added.push(clone(row));
+    };
+
+    const parser = await load('services/html_parser.js');
+    const parse = parser.namespace.default;
+    const {task} = await setup('files', async () => { throw new Error('unused'); }, db);
+    let parseCalls = 0;
+    task.parseHTML = (htmlStr, url) => {
+        assert.equal(inRwTx, false, 'parseHTML must not run inside rw transaction');
+        parseCalls++;
+        return parse(htmlStr, url);
+    };
+
+    await task.extractImages();
+    assert.equal(albumGetCalls, 0, 'extractImages must not issue per-photo album.get lookups');
+    assert.equal(parseCalls, 2, 'parseHTML must skip note/review/annotation rows without <img');
+    assert.equal(rwTxCount, 1, 'extractImages must write all candidates in one rw transaction');
+
+    const byUrl = new Map(added.map(r => [r.url, r]));
+    assert.deepEqual(byUrl.get('https://img.doubanio.com/dup.jpg').tags, ['相册'], 'first-seen album cover must win deduplication');
+    assert.equal(byUrl.get('https://img.doubanio.com/p1-raw.jpg').path, '相册/旅行／2026');
+    assert.equal(byUrl.get('https://img.doubanio.com/orphan-raw.jpg').path, '相册/未命名相册');
+    assert.equal(byUrl.get('https://img.doubanio.com/orphan-raw.jpg').meta.caption, '未命名相册');
+    assert.equal(byUrl.get('https://img.doubanio.com/note-img.jpg').path, '日记/Pic Note');
+    assert.equal(byUrl.get('https://img.doubanio.com/st-n.jpg').path, 'thumbnail');
+    assert.equal(byUrl.has('https://img.doubanio.com/ann-img.jpg'), false, 'existing URL ConstraintError must be swallowed');
+
+    // Non-ConstraintError inside the single rw transaction must propagate
+    db.files.add = async () => { throw Object.assign(new Error('disk full'), {name: 'QuotaExceededError'}); };
+    await assert.rejects(() => task.extractImages(), /disk full/);
+});
+await check('files: run uses id keyset pagination across pages and skips empty URLs', async () => {
+    const db = storage();
+    // Seed 105 rows: ids 10..114, with id 12 already saved and id 15 having empty url
+    for (let i = 0; i < 105; i++) {
+        const id = 10 + i;
+        await db.files.put({
+            id,
+            url: id === 15 ? '' : `https://img.doubanio.com/f-${id}.jpg`,
+            tags: ['照片'],
+            meta: {caption: `c=${id}`, alt: 'a|b', from: 'u'},
+            path: '相册/test',
+            ...(id === 12 ? {save: {public_id: 'already'}} : {}),
+        });
+    }
+    const aboveCursors = [];
+    db.files.filter = pred => ({
+        count: async () => [...db.files.rows.values()].filter(pred).length,
+    });
+    db.files.where = field => {
+        assert.equal(field, 'id');
+        return {
+            above(lastId) {
+                aboveCursors.push(lastId);
+                return {
+                    filter(pred) {
+                        return {
+                            limit(n) {
+                                return {
+                                    toArray: async () => [...db.files.rows.values()]
+                                        .filter(r => r.id > lastId)
+                                        .sort((a, b) => a.id - b.id)
+                                        .filter(pred)
+                                        .slice(0, n)
+                                        .map(clone),
+                                };
+                            },
+                        };
+                    },
+                };
+            },
+        };
+    };
+    const uploadedBodies = [];
+    const {task} = await setup('files', async (url, init, continuous) => {
+        assert.equal(url, 'https://api.cloudinary.com/v1_1/test-cloud/image/upload');
+        assert.equal(init.method, 'POST');
+        assert.equal(continuous, true);
+        uploadedBodies.push(Object.fromEntries(init.body.entries()));
+        return json({public_id: 'p', secure_url: 'https://res.cloudinary.com/p.jpg'});
+    }, db, {id: 1, uid: 'u1'});
+    task.extractImages = async () => {};
+
+    await task.run();
+    // 104 unsaved rows: page 1 has ids 10,11,13..110 (lastId=110), page 2 has ids 111..114 (4 rows < 100 -> stops)
+    assert.deepEqual(aboveCursors, [0, 110]);
+    assert.equal(uploadedBodies.length, 103);
+    assert.deepEqual((await db.files.get(15)).save, {skip: true});
+    assert.equal((await db.files.get(12)).save.public_id, 'already');
+    assert.equal((await db.files.get(114)).save.public_id, 'p');
+    const first = uploadedBodies.find(b => b.file === 'https://img.doubanio.com/f-10.jpg');
+    assert.equal(first.upload_preset, 'douban');
+    assert.equal(first.folder, 'u1/相册/test');
+    assert.equal(first.context, 'caption=c\\=10|alt=a\\|b|from=u');
+    assert.equal(task.completion, 104);
+});
+await check('files: run bounds upload concurrency and isolates errors without claiming new rows', async () => {
+    const makeKeysetDb = async count => {
+        const db = storage();
+        for (let i = 1; i <= count; i++) {
+            await db.files.put({id: i, url: `https://img.doubanio.com/c-${i}.jpg`, tags: ['照片'], meta: {}, path: 'p'});
+        }
+        db.files.filter = pred => ({count: async () => [...db.files.rows.values()].filter(pred).length});
+        db.files.where = () => ({
+            above: lastId => ({
+                filter: pred => ({
+                    limit: n => ({
+                        toArray: async () => [...db.files.rows.values()]
+                            .filter(r => r.id > lastId)
+                            .sort((a, b) => a.id - b.id)
+                            .filter(pred)
+                            .slice(0, n)
+                            .map(clone),
+                    }),
+                }),
+            }),
+        });
+        return db;
+    };
+
+    // Bounded concurrency check (maxInFlight === 4) and single this.fetch resolution
+    const db1 = await makeKeysetDb(10);
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const {task: t1} = await setup('files', async () => {
+        inFlight++;
+        if (inFlight > maxInFlight) maxInFlight = inFlight;
+        await new Promise(r => setTimeout(r, 5));
+        inFlight--;
+        return json({public_id: 'ok', secure_url: 'https://res.cloudinary.com/ok.jpg'});
+    }, db1, {id: 1, uid: 'u1'});
+    let fetchGetterCalls = 0;
+    const rawFetch = t1.fetch;
+    Object.defineProperty(t1, 'fetch', {get() { fetchGetterCalls++; return rawFetch; }});
+    t1.extractImages = async () => {};
+    await t1.run();
+    assert.equal(maxInFlight, 4, 'uploads must run concurrently bounded at UPLOAD_CONCURRENCY=4');
+    assert.equal(fetchGetterCalls, 1, 'this.fetch should be resolved once per run');
+
+    // Error isolation: row 2 fails with 500 while rows 1, 3, 4 are in-flight; rows 5..10 must never start,
+    // and in-flight rows must settle before run() rejects.
+    const db2 = await makeKeysetDb(10);
+    const started = [];
+    let active = 0;
+    const {task: t2} = await setup('files', async (_url, init) => {
+        const fileUrl = init.body.get('file');
+        const id = Number(fileUrl.match(/c-(\d+)\.jpg/)[1]);
+        started.push(id);
+        active++;
+        try {
+            if (id === 2) {
+                await new Promise(r => setTimeout(r, 2));
+                return json({}, 500);
+            }
+            await new Promise(r => setTimeout(r, 15));
+            return json({public_id: `ok-${id}`, secure_url: `https://res.cloudinary.com/${id}.jpg`});
+        } finally {
+            active--;
+        }
+    }, db2, {id: 1, uid: 'u1'});
+    t2.extractImages = async () => {};
+    await assert.rejects(() => t2.run(), /Cloudinary 接口异常/);
+    assert.equal(active, 0, 'all in-flight requests must settle before run() rejects');
+    assert.deepEqual(started.sort((a, b) => a - b), [1, 2, 3, 4], 'no new rows may be claimed after first error');
+    assert.equal((await db2.files.get(2)).save, undefined, 'failed row must not be marked saved');
+    assert.equal((await db2.files.get(1)).save.public_id, 'ok-1', 'settled successful in-flight row is saved');
+    assert.equal((await db2.files.get(5)).save, undefined, 'unclaimed row must remain unsaved');
+});
 for (const name of ['following', 'follower', 'blacklist']) {
     await check(`${name}: worker replay replaces only its partial snapshot`, async () => {
         const db = storage([{table: name, version: 1}]);
