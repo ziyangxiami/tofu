@@ -9,6 +9,13 @@ export function validId(value) {
     return Number(text);
 }
 
+export function countVersionRows(table, version) {
+    if (table.schema?.idxByName?.version && typeof table.where === 'function') {
+        return table.where('version').equals(version).count();
+    }
+    return table.filter(row => row.version === version).count();
+}
+
 export function hasFailure(result) {
     return !result || typeof result !== 'object' || !!result.error || !!result.err ||
         result.result === false || (result.r !== undefined && result.r !== 0) ||
@@ -85,14 +92,26 @@ export default class MigrationTask extends Task {
         const pending = Object.values(this.checkpoint.receipts).some(value => value === 'pending');
         if (pending) throw new TaskError('上次迁移结果尚未确认，已停止自动重发；请在目标账号人工核对。');
         const table = this.storage.table(this.constructor.sourceTable);
-        const query = () => table.filter(row => row.version === this.checkpoint.sourceVersion);
-        this.total = await query().count();
+        const sourceVersion = this.checkpoint.sourceVersion;
+        const primKey = table.schema?.primKey?.keyPath || 'id';
+        this.total = await countVersionRows(table, sourceVersion);
         this.completion = 0;
-        for (let offset = 0; offset < this.total; offset += 100) {
+        let yielded = 0;
+        let hasLastKey = false;
+        let lastKey;
+        while (yielded < this.total) {
             await this.assertSource();
-            const rows = await query().offset(offset).limit(100).toArray();
+            const collection = hasLastKey
+                ? table.where(primKey).above(lastKey).filter(row => row.version === sourceVersion)
+                : table.filter(row => row.version === sourceVersion);
+            const rows = await collection.limit(100).toArray();
             if (!rows.length) throw new TaskError('来源备份内容发生变化，迁移已停止。');
-            for (const row of rows) yield row;
+            for (const row of rows) {
+                yield row;
+                yielded++;
+            }
+            lastKey = rows[rows.length - 1][primKey];
+            hasLastKey = true;
         }
     }
 

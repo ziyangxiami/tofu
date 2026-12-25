@@ -27,7 +27,7 @@ import MigrateFollow from './tasks/migrate/follow.js';
 import MigrateInterest from './tasks/migrate/interest.js';
 import MigrateNote from './tasks/migrate/note.js';
 import MigrateReview from './tasks/migrate/review.js';
-import {validId} from './tasks/migrate/MigrationTask.js';
+import {validId, countVersionRows} from './tasks/migrate/MigrationTask.js';
 
 const RPC_METHODS = new Set(['ping', 'start', 'stop', 'createJob', 'previewMigration', 'loadSettings', 'retryLastJob', 'cancelCurrentJob']);
 const RPC_PROPERTIES = new Set(['status', 'currentJob', 'displayJob', 'debug', 'requestInterval', 'adaptivePacing', 'queuedJobCount', 'hasUnfinishedJobs', 'canRetryLastJob', 'serviceAction']);
@@ -583,7 +583,7 @@ export default class Service extends EventTarget {
                 const version = await storage.local.table('version').get(selection.table);
                 if (!version || !Number.isSafeInteger(version.version)) throw new Error(`${selection.label}没有已完成的备份。`);
                 selection.version = version.version;
-                selection.count = await storage.local.table(selection.table).filter(row => row.version === version.version).count();
+                selection.count = await countVersionRows(storage.local.table(selection.table), version.version);
             }
             // Preview performs reads even while the backup worker is stopped.
             const previewService = {requestInterval: this.requestInterval, logger: this.logger,
