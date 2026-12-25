@@ -287,7 +287,7 @@ await check('valid doubanio.com upload through Service.getFetchURL omits cookies
         './services/StateChangeEvent.js': eventMod,
         './services/Logger.js': loggerMod,
         './services/diagnostics.js': synthetic({recordDiagnostic: async () => {}, newDiagnosticRunId: () => 'run-1'}),
-        './tasks/migrate/MigrationTask.js': synthetic({validId: v => Number(v)}),
+        './tasks/migrate/MigrationTask.js': synthetic({validId: v => Number(v), countVersionRows: async () => 0}),
     })[specifier] || defaults);
     await serviceMod.evaluate();
     const Service = serviceMod.namespace.default;
