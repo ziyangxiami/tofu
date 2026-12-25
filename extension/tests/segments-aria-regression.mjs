@@ -128,9 +128,10 @@ const context = vm.createContext({
 });
 
 const unused = new vm.SyntheticModule(['default'], function () { this.setExport('default', {}); }, {context});
-const exporterStub = new vm.SyntheticModule(['default', 'formatRating'], function () {
+const exporterStub = new vm.SyntheticModule(['default', 'formatRating', 'compareInterestRows'], function () {
     this.setExport('default', {});
     this.setExport('formatRating', () => '');
+    this.setExport('compareInterestRows', () => 0);
 }, {context});
 
 const explorerCode = source('explorer.js').split('\nlet tab = TabPanel.render();')[0]
