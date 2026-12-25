@@ -9,6 +9,34 @@ const PAGE_SIZE = 20;
 const URL_DOUMAIL = 'https://www.douban.com/doumail/?start={start}';
 const URL_DOUMAIL_LOAD_MORE = 'https://www.douban.com/j/doumail/loadmore';
 
+function parseLoadMoreFlag(value) {
+    if (value === undefined || value === null || value === false || value === 0) {
+        return false;
+    }
+    if (value === true) {
+        return true;
+    }
+    if (typeof value === 'number') {
+        return Number.isSafeInteger(value) && value > 0 ? true : null;
+    }
+    if (typeof value === 'string') {
+        const normalized = value.trim().toLowerCase();
+        if (normalized === '' || normalized === '0' || normalized === 'false') {
+            return false;
+        }
+        if (normalized === 'true') {
+            return true;
+        }
+        if (/^\d+$/.test(normalized)) {
+            const parsed = Number(normalized);
+            if (Number.isSafeInteger(parsed)) {
+                return parsed > 0;
+            }
+        }
+    }
+    return null;
+}
+
 
 export default class Doumail extends Task {
     async run() {
@@ -17,6 +45,8 @@ export default class Doumail extends Task {
         }
         let pageCount = 1;
         const seenContacts = new Set();
+        let savedContacts = 0;
+        let failedContacts = 0;
         for (let i = 0; i < pageCount; i ++) {
             let fetch = await this.fetch
             let response = await fetch(URL_DOUMAIL.replace('{start}', i * PAGE_SIZE));
@@ -71,8 +101,9 @@ export default class Doumail extends Task {
                 };
                 let readMore = true;
                 let lastDate = null;
+                let contactFailed = false;
                 const seenPages = new Set();
-                for (let start = 0; readMore; start += PAGE_SIZE) {
+                for (let start = 0, mailPage = 1; readMore; start += PAGE_SIZE, mailPage++) {
                     let postData = new URLSearchParams();
                     postData.append('start', start);
                     postData.append('target_id', userId);
@@ -84,14 +115,53 @@ export default class Doumail extends Task {
                         body: postData,
                     });
                     if (response.status != 200) {
+                        await recordDiagnostic(this.diagnosticRunId, 'doumail.loadmore', {
+                            task: 'Doumail',
+                            reason: 'http_error',
+                            status: response.status,
+                            pages: mailPage,
+                            count: savedContacts,
+                            failedCount: failedContacts,
+                        });
                         throw new TaskError('豆瓣服务器返回错误');
                     }
                     let json = await response.json();
-                    if (!json || json.err || typeof json.html !== 'string' ||
-                        ![true, false, 0, 1, '0', '1'].includes(json.more)) {
+                    if (!json || typeof json !== 'object' || Array.isArray(json)) {
+                        await recordDiagnostic(this.diagnosticRunId, 'doumail.loadmore', {
+                            task: 'Doumail',
+                            reason: 'invalid_response',
+                            pages: mailPage,
+                            count: savedContacts,
+                            failedCount: failedContacts,
+                        });
                         throw new TaskError('豆邮接口返回错误或无效内容');
                     }
-                    readMore = json.more === true || json.more === 1 || json.more === '1';
+                    if (json.err) {
+                        failedContacts++;
+                        contactFailed = true;
+                        const displayName = contactName || '未知联系人';
+                        this.logger?.warning?.(`豆邮联系人「${displayName}」第 ${mailPage} 页返回接口错误，已跳过该会话。`);
+                        await recordDiagnostic(this.diagnosticRunId, 'doumail.loadmore', {
+                            task: 'Doumail',
+                            reason: 'api_error',
+                            pages: mailPage,
+                            count: savedContacts,
+                            failedCount: failedContacts,
+                        });
+                        break;
+                    }
+                    const nextReadMore = parseLoadMoreFlag(json.more);
+                    if (typeof json.html !== 'string' || nextReadMore === null) {
+                        await recordDiagnostic(this.diagnosticRunId, 'doumail.loadmore', {
+                            task: 'Doumail',
+                            reason: 'invalid_response',
+                            pages: mailPage,
+                            count: savedContacts,
+                            failedCount: failedContacts,
+                        });
+                        throw new TaskError('豆邮接口返回错误或无效内容');
+                    }
+                    readMore = nextReadMore;
                     if (seenPages.has(json.html) || (readMore && !json.html.trim())) {
                         throw new TaskError('豆邮分页内容重复或缺失，已保存此前内容');
                     }
@@ -135,9 +205,19 @@ export default class Doumail extends Task {
                         throw new TaskError('豆邮分页未返回消息，已保存此前内容');
                     }
                 }
+                if (contactFailed) {
+                    continue;
+                }
                 await this.storage.doumailContact.put(doumailContact);
+                savedContacts++;
                 this.step();
             }
+        }
+        if (failedContacts > 0 && savedContacts === 0) {
+            throw new TaskError('豆邮接口返回错误或无效内容');
+        }
+        if (failedContacts > 0) {
+            this.logger?.warning?.(`部分豆邮会话接口返回错误（跳过 ${failedContacts} 个会话），已保存 ${savedContacts} 个有效会话。`);
         }
         // pageCount * PAGE_SIZE is only an estimate while scanning. The last
         // page can have fewer contacts; do not inflate the final saved count.

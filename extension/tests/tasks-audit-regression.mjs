@@ -412,6 +412,93 @@ await check('doumail: wrapped HTML fragments save messages and preserve dates ac
     assert.equal((await db.doumail.get(22)).datetime, '2026-10-16 12:30');
     assert.equal(db.doumailContact.rows.size, 1);
 });
+for (const [label, moreValue] of [['undefined', undefined], ['null', null], ['empty string', ''], ['string false', 'false']]) {
+    await check(`doumail: treats json.more=${label} as no more pages`, async () => {
+        let requests = 0;
+        const {task, db} = await setup('doumail', async (_url, init) => {
+            if (init?.method !== 'POST') return html(mailContacts);
+            requests++;
+            const payload = {html: '<div class="chat" data="31"><div class="content">Only page</div></div>'};
+            if (moreValue !== undefined) payload.more = moreValue;
+            return json(payload);
+        });
+        await task.run();
+        assert.equal(requests, 1);
+        assert.equal(db.doumail.rows.size, 1);
+        assert.equal(db.doumailContact.rows.size, 1);
+        assert.equal(task.completion, 1);
+        assert.equal(task.total, 1);
+    });
+}
+for (const [label, moreValue] of [['positive integer 20', 20], ['string true', 'true'], ['positive integer string', '20']]) {
+    await check(`doumail: treats json.more=${label} as having more pages`, async () => {
+        let requests = 0;
+        const {task, db} = await setup('doumail', async (_url, init) => {
+            if (init?.method !== 'POST') return html(mailContacts);
+            requests++;
+            return json({
+                more: requests === 1 ? moreValue : false,
+                html: `<div class="chat" data="${40 + requests}"><div class="content">Page ${requests}</div></div>`,
+            });
+        });
+        await task.run();
+        assert.equal(requests, 2);
+        assert.equal(db.doumail.rows.size, 2);
+        assert.equal(db.doumailContact.rows.size, 1);
+        assert.equal(task.completion, 1);
+        assert.equal(task.total, 1);
+    });
+}
+const twoMailContacts = '<div class="doumail-list"><ul>' +
+    '<li><span class="operations"><a class="post_link report" data-id="10" data-sname="失效会话"></a></span><div class="title"><a class="url" href="https://www.douban.com/doumail/10/"></a></div></li>' +
+    '<li><span class="operations"><a class="post_link report" data-id="11" data-sname="正常联系人"></a></span><div class="title"><a class="url" href="https://www.douban.com/doumail/11/"></a></div></li>' +
+    '</ul></div>';
+await check('doumail: skips a contact returning json.err and saves remaining valid contacts', async () => {
+    const warnings = [];
+    const {task, db} = await setup('doumail', async (_url, init) => {
+        if (init?.method !== 'POST') return html(twoMailContacts);
+        const targetId = init.body.get('target_id');
+        if (targetId === '10') return json({err: 'contact_unavailable', more: false, html: ''});
+        return json({more: false, html: '<div class="chat" data="110"><div class="content">Saved message</div></div>'});
+    });
+    task.logger = {debug() {}, warning: msg => warnings.push(msg), error() {}};
+    await task.run();
+    assert.equal(db.doumailContact.rows.size, 1);
+    assert.equal(await db.doumailContact.get(10), undefined);
+    assert.equal((await db.doumailContact.get(11)).id, 11);
+    assert.equal((await db.doumail.get(110)).content, 'Saved message');
+    assert.equal(task.completion, 1);
+    assert.equal(task.total, 1);
+    assert(warnings.some(m => m.includes('失效会话')));
+    assert(warnings.some(m => m.includes('跳过 1 个会话') && m.includes('已保存 1 个有效会话')));
+});
+await check('doumail: fails closed when every contact returns json.err', async () => {
+    const {task, db} = await setup('doumail', async (_url, init) => {
+        if (init?.method !== 'POST') return html(twoMailContacts);
+        return json({err: 'denied', more: false, html: ''});
+    });
+    await assert.rejects(() => task.run(), /豆邮接口返回错误或无效内容/);
+    assert.equal(db.doumailContact.rows.size, 0);
+    assert.equal(task.completion, 0);
+});
+for (const [label, payload] of [
+    ['null payload', null],
+    ['array payload', []],
+    ['non-string html', {more: false, html: null}],
+    ['negative more', {more: -1, html: ''}],
+    ['NaN more', {more: Number.NaN, html: ''}],
+    ['object more', {more: {}, html: ''}],
+    ['invalid string more', {more: 'yes', html: ''}],
+]) {
+    await check(`doumail: rejects invalid loadmore payload (${label})`, async () => {
+        const {task, db} = await setup('doumail', async (_url, init) => {
+            if (init?.method !== 'POST') return html(mailContacts);
+            return {status: 200, json: async () => payload};
+        });
+        await assert.rejects(() => task.run(), /豆邮接口返回错误或无效内容/);
+        assert.equal(db.doumailContact.rows.size, 0);
+    });
+}
 await check('HTML pagination rejects invalid totalPage instead of silently stopping after page one', async () => {
     const helper = await load('tasks/_validation.js');
     const parser = await load('services/html_parser.js');

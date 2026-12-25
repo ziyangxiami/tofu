@@ -332,6 +332,14 @@ await recordDiagnostic('run-validation', 'doulist.api', {
     task: 'Doulist', listType: 'owned', reason: 'empty_response',
     pages: 1, attempt: 2, apiTotal: 55, apiGroups: 0,
 });
+await recordDiagnostic('run-validation', 'doumail.loadmore', {
+    task: 'Doumail', reason: 'api_error', pages: 2, count: 10, failedCount: 1,
+    err: 'raw-secret-doumail-error', html: '<div>private-doumail-body</div>',
+    targetId: '998877', url: 'https://www.douban.com/doumail/998877/',
+});
+await recordDiagnostic('run-validation', 'doumail.loadmore', {
+    task: 'Doumail', reason: 'http_error', status: 500, pages: 1, count: 3, failedCount: 0,
+});
 const report = await getDiagnosticReport();
 assert(report.entries.some(entry => entry.event === 'doulist.missing_tags' && entry.count === 1));
 assert(report.entries.some(entry => entry.event === 'doulist.api' && entry.listType === 'owned' && entry.apiGroups === 1));
@@ -345,8 +353,13 @@ assert(report.entries.some(entry => entry.errorType === 'DataError'));
 assert(report.entries.some(entry => entry.errorLocation === 'tasks/doulist.js:14'));
 assert(report.entries.some(entry => entry.event === 'photo.invalid_id' && entry.idType === 'string' && entry.pages === 1));
 assert(report.entries.some(entry => entry.event === 'doulist.api' && entry.attempt === 2 && entry.pages === 1 && entry.apiTotal === 55 && entry.apiGroups === 0));
+assert(report.entries.some(entry => entry.event === 'doumail.loadmore' && entry.task === 'Doumail' && entry.reason === 'api_error' && entry.pages === 2 && entry.count === 10 && entry.failedCount === 1));
+assert(report.entries.some(entry => entry.event === 'doumail.loadmore' && entry.task === 'Doumail' && entry.reason === 'http_error' && entry.status === 500 && entry.pages === 1 && entry.count === 3 && entry.failedCount === 0));
 const exported = JSON.stringify(report);
 assert(!exported.includes('secret-cookie'));
 assert(!exported.includes('private backup content'));
 assert(!exported.includes('secret.example'));
+assert(!exported.includes('raw-secret-doumail-error'));
+assert(!exported.includes('private-doumail-body'));
+assert(!exported.includes('998877'));
 console.log('backup regression: passed');
