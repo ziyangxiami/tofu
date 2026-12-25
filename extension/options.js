@@ -367,7 +367,7 @@ export default class ServicePanel {
                 statusName = '运行中';
                 break;
         }
-        const startText = this.$start[0]?.querySelector('label');
+        const startText = this.$start[0]?.querySelector('.service-ctrl-label, span:not(.icon)');
         if (startText && startText.textContent !== startLabel) startText.textContent = startLabel;
         if (this.$cancel[0]) this.$cancel[0].classList.toggle('is-hidden', !canCancel);
         this.panel.querySelectorAll('.service-ctrl').forEach(control => {

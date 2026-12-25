@@ -6,6 +6,7 @@ import {pageStep, assertNotChallengePage} from './_validation.js';
 
 
 const PAGE_SIZE = 50;
+const MAX_CHECKPOINT_VISITED = 50;
 const URL_ANNOTATIONS = 'https://m.douban.com/rexxar/api/v2/user/{uid}/annotations?start={start}&count=50&ck={ck}&for_mobile=1';
 const URL_ANNOTATIONS_WEB = 'https://book.douban.com/people/{uid}/annotation/';
 const URL_TOPIC_API = 'https://m.douban.com/rexxar/api/v2/group/topic/{id}?ck={ck}';
@@ -236,7 +237,7 @@ export default class Annotation extends Task {
             pages++;
             this.checkpoint = {
                 kind: 'annotation-web', nextURL: followingURL,
-                visited: [...visited], saved, pages,
+                visited: [...visited].slice(-MAX_CHECKPOINT_VISITED), saved, pages,
                 lastPageSignature: signature,
             };
             await this.saveCheckpoint?.();
