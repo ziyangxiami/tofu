@@ -82,6 +82,7 @@ export default class Task {
         this.isOtherUser = isOtherUser;
         this.total = 1;
         this.completion = 0;
+        this.warning = null;
         this.parseHTML = Task.parseHTML
     }
 
@@ -105,6 +106,7 @@ export default class Task {
             total: this.total,
             completion: this.completion,
             checkpoint: this.checkpoint || null,
+            warning: this.warning || null,
             // 忽略不可序列化的成员变量：fetch、logger、parseHTML、storage
         };
     }
