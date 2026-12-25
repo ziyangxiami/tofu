@@ -1313,4 +1313,358 @@ await check('batch: board deduplicates intra-page IDs, preserves existing rows, 
     assert.equal((await db.board.get(7)).message, 'first-7', 'intra-page duplicate must keep first occurrence');
     assert.equal((await db.board.get(6)).message, 'msg-6');
 });
+await check('status: incremental run skips fulltext fetch for stored long statuses, advances cursor, and fails on new fulltext error', async () => {
+    const db = storage([{table: 'status', version: 1, lastId: ''}]);
+    const longText = 'A'.repeat(145) + '...';
+    const existing = {id: 200, created: 1000, status: {id: '200', text: 'Saved fulltext 200'}};
+    await db.status.put(existing);
+    const fulltextIds = [];
+    const cursors = [];
+    const {task} = await setup('status', async url => {
+        if (url.includes('/user_timeline/')) {
+            const maxId = new URL(url).searchParams.get('max_id');
+            cursors.push(maxId);
+            if (maxId === '') {
+                return json({
+                    items: [
+                        {status: {id: '200', text: longText}},
+                        {status: {id: '199', text: longText}},
+                        {status: {id: '199', text: 'duplicate on same page'}},
+                    ],
+                });
+            }
+            return json({items: []});
+        }
+        const match = url.match(/\/status\/(\d+)/);
+        fulltextIds.push(match[1]);
+        return json({id: match[1], text: `Fetched fulltext ${match[1]}`});
+    }, db, {id: 1, statuses_count: 2});
+    await task.run();
+    assert.deepEqual(fulltextIds, ['199']);
+    assert.deepEqual(cursors, ['', '199']);
+    assert.equal((await db.status.get(200)).status.text, 'Saved fulltext 200');
+    assert.equal((await db.status.get(199)).status.text, 'Fetched fulltext 199');
+    assert.equal(task.completion, 2);
+
+    const dupDb = storage([{table: 'status', version: 1, lastId: ''}]);
+    const origGet = dupDb.status.get.bind(dupDb.status);
+    let getCalls = 0;
+    dupDb.status.get = async id => {
+        getCalls++;
+        // Simulate a same-page duplicate reaching storage.status.add() to verify ConstraintError guard.
+        if (id === 300 && getCalls === 2) return undefined;
+        return origGet(id);
+    };
+    let page = 0;
+    const dupRun = await setup('status', async () => {
+        page++;
+        return json({items: page === 1 ? [{status: {id: '300', text: 'first'}}, {status: {id: '300', text: 'dup'}}] : []});
+    }, dupDb, {id: 1, statuses_count: 1});
+    await dupRun.task.run();
+    assert.equal((await dupDb.status.get(300)).status.text, 'first');
+
+    const failDb = storage([{table: 'status', version: 1, lastId: ''}]);
+    await failDb.status.put(existing);
+    const failRun = await setup('status', async url => {
+        if (url.includes('/user_timeline/')) {
+            return json({items: [{status: {id: '201', text: longText}}]});
+        }
+        return json({}, 500);
+    }, failDb, {id: 1, statuses_count: 2});
+    await assert.rejects(() => failRun.task.run(), /服务器返回错误/);
+    assert.deepEqual(await failDb.status.get(200), existing);
+    assert.equal(await failDb.status.get(201), undefined);
+});
+await check('review: incremental run skips unchanged records, refetches changed metadata or missing fulltext with history, and preserves state on failure', async () => {
+    const db = storage([{table: 'review', version: 1}]);
+    await db.review.put({
+        id: 10, version: 1, type: 'book',
+        review: {id: '10', url: 'https://book.douban.com/review/10/', update_time: '2026-01-01', title: 'Same', abstract: 'Same abs', fulltext: '<p>Saved 10</p>'},
+    });
+    await db.review.put({
+        id: 11, version: 1, type: 'book',
+        review: {id: '11', url: 'https://book.douban.com/review/11/', update_time: '2026-01-01', title: 'Old Title', abstract: 'Abs 11', fulltext: '<p>Old 11</p>'},
+    });
+    await db.review.put({
+        id: 12, version: 1, type: 'book',
+        review: {id: '12', url: 'https://book.douban.com/review/12/', update_time: '2026-01-01', title: 'Title 12', abstract: 'Old abs', fulltext: '<p>Old 12</p>'},
+    });
+    await db.review.put({
+        id: 13, version: 1, type: 'book',
+        review: {id: '13', url: 'https://book.douban.com/review/13/', update_time: '2026-01-01', title: 'Title 13', abstract: 'Abs 13'},
+    });
+    const fetchedDetails = [];
+    const {task} = await setup('review', async url => {
+        if (url.includes('/rexxar/')) {
+            const type = new URL(url).searchParams.get('type');
+            if (type !== 'book') return json({start: 0, count: 50, total: 0, reviews: []});
+            return json({
+                start: 0, count: 50, total: 4,
+                reviews: [
+                    {id: '10', url: 'https://book.douban.com/review/10/', update_time: '2026-01-01', title: 'Same', abstract: 'Same abs'},
+                    {id: '11', url: 'https://book.douban.com/review/11/', update_time: '2026-01-01', title: 'New Title', abstract: 'Abs 11'},
+                    {id: '12', url: 'https://book.douban.com/review/12/', update_time: '2026-01-01', title: 'Title 12', abstract: 'New abs'},
+                    {id: '13', url: 'https://book.douban.com/review/13/', update_time: '2026-01-01', title: 'Title 13', abstract: 'Abs 13'},
+                ],
+            });
+        }
+        const id = url.match(/\/review\/(\d+)\//)[1];
+        fetchedDetails.push(id);
+        return html(`<div class="review-content"><p>Fetched ${id}</p></div>`);
+    }, db);
+    await task.run();
+    assert.deepEqual(fetchedDetails, ['11', '12', '13']);
+    const r10 = await db.review.get(10);
+    assert.equal(r10.version, 2);
+    assert.equal(r10.review.fulltext, '<p>Saved 10</p>');
+    assert.equal(r10.history, undefined);
+    const r11 = await db.review.get(11);
+    assert.equal(r11.version, 2);
+    assert.equal(r11.review.fulltext, '<p>Fetched 11</p>');
+    assert.equal(r11.history[1].fulltext, '<p>Old 11</p>');
+    assert.equal(r11.history[1].title, 'Old Title');
+    const r12 = await db.review.get(12);
+    assert.equal(r12.version, 2);
+    assert.equal(r12.review.fulltext, '<p>Fetched 12</p>');
+    assert.equal(r12.history[1].fulltext, '<p>Old 12</p>');
+    const r13 = await db.review.get(13);
+    assert.equal(r13.version, 2);
+    assert.equal(r13.review.fulltext, '<p>Fetched 13</p>');
+    assert.equal(task.completion, 4);
+    assert.equal((await db.version.get('review')).version, 2);
+
+    const failDb = storage([{table: 'review', version: 1}]);
+    const saved = {id: 20, version: 1, type: 'book', review: {id: '20', url: 'https://book.douban.com/review/20/', update_time: '2026-01-01', title: 'T', abstract: 'Old', fulltext: '<p>Saved</p>'}};
+    await failDb.review.put(saved);
+    const failRun = await setup('review', async url => {
+        if (url.includes('/rexxar/')) {
+            const type = new URL(url).searchParams.get('type');
+            if (type !== 'book') return json({start: 0, count: 50, total: 0, reviews: []});
+            return json({start: 0, count: 50, total: 1, reviews: [{id: '20', url: 'https://book.douban.com/review/20/', update_time: '2026-01-01', title: 'T', abstract: 'Edited'}]});
+        }
+        return html('', 500);
+    }, failDb);
+    await assert.rejects(() => failRun.task.run(), /评论正文获取失败/);
+    assert.deepEqual(await failDb.review.get(20), saved);
+    assert.equal((await failDb.version.get('review')).version, 1);
+});
+await check('annotation: run(), crawlWebpage(), and supplementWebTopicAnnotations() skip unchanged records, refetch edits with history, and preserve richer subject', async () => {
+    const parser = await load('services/html_parser.js');
+    const parse = parser.namespace.default;
+    const richSubject = {id: '34996404', title: '苏东坡新传', url: 'https://book.douban.com/subject/34996404/', rating: {value: 9.4, count: 9291}};
+
+    // Part 1: Annotation.run() + supplementWebTopicAnnotations()
+    const db1 = storage([{table: 'annotation', version: 1}]);
+    await db1.annotation.put({
+        id: 101, version: 1, subject: 34996404,
+        annotation: {
+            id: '101', url: 'https://book.douban.com/annotation/101/',
+            update_time: '2026-01-01', title: 'Same', abstract: 'Same abs', chapter: 'Ch 1', page: '12',
+            fulltext: '<p>Saved 101</p>', subject: richSubject,
+        },
+    });
+    await db1.annotation.put({
+        id: 102, version: 1, subject: 34996404,
+        annotation: {
+            id: '102', url: 'https://book.douban.com/annotation/102/',
+            update_time: '2026-01-01', title: 'Same', abstract: 'Same abs', chapter: 'Ch 1', page: '12',
+            fulltext: '<p>Old 102</p>', subject: richSubject,
+        },
+    });
+    await db1.annotation.put({
+        id: 103, version: 1, subject: 34996404,
+        annotation: {
+            id: '103', url: 'https://book.douban.com/annotation/103/',
+            update_time: '2026-01-01', title: 'Same', abstract: 'Same abs', chapter: 'Ch 1', page: '10',
+            fulltext: '<p>Old 103</p>', subject: richSubject,
+        },
+    });
+    await db1.annotation.put({
+        id: 508745581, version: 1, subject: 34996404,
+        annotation: {
+            id: '508745581', url: 'https://www.douban.com/topic/508745581/',
+            update_time: '2026-12-15 19:56:31', title: '而书独存', abstract: '后五百岁', chapter: '第九章书斋内外', page: '',
+            fulltext: '<p>Saved topic 508745581</p>', source_type: 'topic', subject: richSubject,
+        },
+    });
+    await db1.annotation.put({
+        id: 508745582, version: 1, subject: 34996404,
+        annotation: {
+            id: '508745582', url: 'https://www.douban.com/topic/508745582/',
+            update_time: '2026-12-15 19:56:31', title: '旧题', abstract: '旧摘要', chapter: '旧章', page: '',
+            fulltext: '<p>Old topic 508745582</p>', source_type: 'topic', subject: richSubject,
+        },
+    });
+
+    const supplementHtml = `
+      <div class="annotations-item">
+        <div class="book-cover"><img src="https://img.example/book.jpg" /></div>
+        <div class="annotations-context">
+          <h3><a href="https://book.douban.com/people/1714845/annotation/34996404/" title="苏东坡新传">苏东坡新传 (2)</a></h3>
+          <ul class="rnotes">
+            <li class="item">
+              <h5><a href="https://www.douban.com/topic/508745581/">而书独存</a></h5>
+              <div class="reading-note"><div class="abstract">后五百岁</div></div>
+            </li>
+            <li class="item">
+              <h5><a href="https://www.douban.com/topic/508745582/">旧题</a></h5>
+              <div class="reading-note"><div class="abstract">新摘要</div></div>
+            </li>
+          </ul>
+        </div>
+      </div>
+    `;
+
+    const fetchedDetailUrls1 = [];
+    const run1 = await setup('annotation', async url => {
+        if (url.includes('/rexxar/api/v2/user/1714845/annotations')) {
+            return json({
+                total: 3,
+                collections: [{
+                    subject: {id: '34996404', title: '苏东坡新传'},
+                    annotations: [
+                        {id: '101', url: 'https://book.douban.com/annotation/101/', update_time: '2026-01-01', title: 'Same', abstract: 'Same abs', chapter: 'Ch 1', page: '12'},
+                        {id: '102', url: 'https://book.douban.com/annotation/102/', update_time: '2026-01-01', title: 'Same', abstract: 'Same abs', chapter: 'Ch 2', page: '12'},
+                        {id: '103', url: 'https://book.douban.com/annotation/103/', update_time: '2026-01-01', title: 'Same', abstract: 'Same abs', chapter: 'Ch 1', page: '20'},
+                    ],
+                }],
+            });
+        }
+        if (url.includes('book.douban.com/people/1714845/annotation/')) return html(supplementHtml);
+        fetchedDetailUrls1.push(url);
+        if (url.includes('/annotation/102/')) return html('<div id="link-report"><p>New 102</p></div>');
+        if (url.includes('/annotation/103/')) return html('<div id="link-report"><p>New 103</p></div>');
+        if (url.includes('/group/topic/508745582')) {
+            return json({
+                id: '508745582', title: '旧题', abstract: '新摘要',
+                content: '<p>New topic 508745582</p>',
+                create_time: '2026-12-15 05:16:05', update_time: '2026-12-16 00:00:00',
+            });
+        }
+        return html('', 404);
+    }, db1, {id: 1714845, uid: '1714845'});
+    run1.task.parseHTML = parse;
+    await run1.task.run();
+
+    assert.equal(fetchedDetailUrls1.some(u => u.includes('101')), false, 'unchanged API annotation must not refetch');
+    assert.equal(fetchedDetailUrls1.some(u => u.includes('508745581')), false, 'unchanged supplement topic annotation must not refetch');
+    assert.equal(fetchedDetailUrls1.length, 3);
+
+    const a101 = await db1.annotation.get(101);
+    assert.equal(a101.version, 2);
+    assert.equal(a101.annotation.fulltext, '<p>Saved 101</p>');
+    assert.equal(a101.annotation.subject.rating.value, 9.4);
+    assert.equal(a101.history, undefined);
+
+    const a102 = await db1.annotation.get(102);
+    assert.equal(a102.version, 2);
+    assert.equal(a102.annotation.fulltext, '<p>New 102</p>');
+    assert.equal(a102.history[1].fulltext, '<p>Old 102</p>');
+    assert.equal(a102.annotation.subject.rating.value, 9.4);
+
+    const a103 = await db1.annotation.get(103);
+    assert.equal(a103.version, 2);
+    assert.equal(a103.annotation.fulltext, '<p>New 103</p>');
+    assert.equal(a103.history[1].fulltext, '<p>Old 103</p>');
+
+    const t581 = await db1.annotation.get(508745581);
+    assert.equal(t581.version, 2);
+    assert.equal(t581.annotation.fulltext, '<p>Saved topic 508745581</p>');
+    assert.equal(t581.annotation.chapter, '第九章书斋内外');
+    assert.equal(t581.annotation.subject.rating.value, 9.4);
+    assert.equal(t581.history, undefined);
+
+    const t582 = await db1.annotation.get(508745582);
+    assert.equal(t582.version, 2);
+    assert.equal(t582.annotation.fulltext, '<p>New topic 508745582</p>');
+    assert.equal(t582.history[1].fulltext, '<p>Old topic 508745582</p>');
+    assert.equal(t582.annotation.subject.rating.value, 9.4);
+    assert.equal(run1.task.completion, 5);
+    assert.equal((await db1.version.get('annotation')).version, 2);
+
+    // Part 2: Annotation.crawlWebpage() skips both unchanged /topic/ and unchanged /annotation/ records
+    const db2 = storage([{table: 'annotation', version: 1}]);
+    await db2.annotation.put({
+        id: 508745581, version: 1, subject: 34996404,
+        annotation: {
+            id: '508745581', url: 'https://www.douban.com/topic/508745581/',
+            update_time: '2026-12-15 19:56:31', title: '而书独存', abstract: '后五百岁', chapter: '第九章书斋内外', page: '',
+            fulltext: '<p>Saved topic</p>', source_type: 'topic', subject: richSubject,
+        },
+    });
+    await db2.annotation.put({
+        id: 148937726, version: 1, subject: 34996404,
+        annotation: {
+            id: '148937726', url: 'https://book.douban.com/annotation/148937726/',
+            title: '多少念念不忘', abstract: '旧笔记摘要', chapter: '多少念念不忘', page: '',
+            fulltext: 'Legacy annotation body', subject: richSubject,
+        },
+    });
+    const webFallbackHtml = `
+      <div class="annotations-item">
+        <div class="book-cover"><img src="https://img.example/book.jpg" /></div>
+        <div class="annotations-context">
+          <h3><a href="https://book.douban.com/people/1714845/annotation/34996404/" title="苏东坡新传">苏东坡新传 (2)</a></h3>
+          <ul class="rnotes">
+            <li class="item">
+              <h5><a href="https://www.douban.com/topic/508745581/">而书独存</a></h5>
+              <div class="reading-note"><div class="abstract">后五百岁</div></div>
+            </li>
+            <li class="item">
+              <h5><a href="https://book.douban.com/annotation/148937726/">多少念念不忘</a></h5>
+              <div class="reading-note"><div class="abstract">旧笔记摘要</div></div>
+            </li>
+          </ul>
+        </div>
+      </div>
+    `;
+    let webDetailFetches = 0;
+    const run2 = await setup('annotation', async url => {
+        if (url.includes('/rexxar/api/v2/user/1714845/annotations')) return json({total: 0, collections: []});
+        if (url.includes('book.douban.com/people/1714845/annotation/')) return html(webFallbackHtml);
+        webDetailFetches++;
+        return html('', 500);
+    }, db2, {id: 1714845, uid: '1714845'});
+    run2.task.parseHTML = parse;
+    await run2.task.run();
+    assert.equal(webDetailFetches, 0, 'crawlWebpage must issue 0 detail fetches for unchanged records');
+    assert.equal((await db2.annotation.get(508745581)).version, 2);
+    assert.equal((await db2.annotation.get(508745581)).annotation.subject.rating.value, 9.4);
+    assert.equal((await db2.annotation.get(148937726)).version, 2);
+    assert.equal((await db2.annotation.get(148937726)).annotation.subject.rating.value, 9.4);
+    assert.equal(run2.task.completion, 2);
+
+    // Part 3: Failed detail fetch in crawlWebpage on edited item preserves old row and version
+    const db3 = storage([{table: 'annotation', version: 1}]);
+    const oldLegacy = {
+        id: 148937726, version: 1, subject: 34996404,
+        annotation: {
+            id: '148937726', url: 'https://book.douban.com/annotation/148937726/',
+            title: '旧标题', abstract: '旧笔记摘要', chapter: '旧标题', page: '',
+            fulltext: 'Legacy annotation body', subject: richSubject,
+        },
+    };
+    await db3.annotation.put(oldLegacy);
+    const run3 = await setup('annotation', async url => {
+        if (url.includes('/rexxar/api/v2/user/1714845/annotations')) return json({total: 0, collections: []});
+        if (url.includes('book.douban.com/people/1714845/annotation/')) {
+            return html(`
+              <div class="annotations-item">
+                <div class="annotations-context">
+                  <h3><a href="https://book.douban.com/people/1714845/annotation/34996404/" title="苏东坡新传">苏东坡新传</a></h3>
+                  <ul class="rnotes"><li class="item">
+                    <h5><a href="https://book.douban.com/annotation/148937726/">新标题</a></h5>
+                    <div class="reading-note"><div class="abstract">旧笔记摘要</div></div>
+                  </li></ul>
+                </div>
+              </div>
+            `);
+        }
+        return html('', 500);
+    }, db3, {id: 1714845, uid: '1714845'});
+    run3.task.parseHTML = parse;
+    await assert.rejects(() => run3.task.run(), /读书笔记正文获取失败/);
+    assert.deepEqual(await db3.annotation.get(148937726), oldLegacy);
+    assert.equal((await db3.version.get('annotation')).version, 1);
+});
 console.log(`task audit regression: ${checks} passed`);

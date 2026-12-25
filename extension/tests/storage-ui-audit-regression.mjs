@@ -50,6 +50,136 @@ assert.match(aborted.calls[0].message, /commit failed/);
 assert.equal(importFixture(['status'], {status: 'invalid'}).calls[0].name, 'TypeError');
 assert.deepEqual(importFixture(['status'], {}).calls, [null]);
 
+// importFromObject hoists transaction.objectStore(storeName) outside the row loop.
+{
+    let objectStoreLookups = 0;
+    const writes = [];
+    let tx;
+    const calls = [];
+    importer.namespace.importFromObject({
+        objectStoreNames: ['status'],
+        transaction(names, mode) {
+            assert.equal(mode, 'readwrite');
+            tx = {
+                objectStore(name) {
+                    objectStoreLookups++;
+                    return {add(row) { writes.push({name, row}); return {}; }};
+                },
+                abort() { this.onabort({target: this}); },
+            };
+            return tx;
+        },
+    }, {status: [{id: 1}, {id: 2}, {id: 3}]}, error => calls.push(error));
+    assert.equal(objectStoreLookups, 1, 'importFromObject must look up each object store once');
+    assert.equal(writes.length, 3);
+    tx.oncomplete();
+    assert.deepEqual(calls, [null]);
+}
+
+// exportToObject uses getAll() when available, falls back to openCursor(), handles empty DBs, and guards callbacks.
+{
+    let getAllCalls = 0;
+    let openCursorCalls = 0;
+    const exportCalls = [];
+    const requests = [];
+    importer.namespace.exportToObject({
+        objectStoreNames: ['status', 'version'],
+        transaction(names, mode) {
+            assert.equal(mode, 'readonly');
+            return {
+                objectStore(name) {
+                    return {
+                        getAll() {
+                            getAllCalls++;
+                            const req = {};
+                            requests.push({name, req});
+                            return req;
+                        },
+                        openCursor() {
+                            openCursorCalls++;
+                            throw new Error('openCursor should not be called when getAll is available');
+                        },
+                    };
+                },
+            };
+        },
+    }, (error, data) => exportCalls.push({error, data}));
+    assert.equal(getAllCalls, 2);
+    assert.equal(openCursorCalls, 0);
+    requests[0].req.onsuccess({target: {result: [{id: 1}]}});
+    requests[1].req.onsuccess({target: {result: [{table: 'status', version: 2}]}});
+    assert.equal(exportCalls.length, 1);
+    assert.equal(exportCalls[0].error, null);
+    assert.deepEqual(JSON.parse(JSON.stringify(exportCalls[0].data)), {status: [{id: 1}], version: [{table: 'status', version: 2}]});
+
+    // Fallback to openCursor() when store.getAll is unavailable.
+    let cursorSteps = 0;
+    const cursorCalls = [];
+    importer.namespace.exportToObject({
+        objectStoreNames: ['status'],
+        transaction() {
+            return {
+                objectStore() {
+                    return {
+                        openCursor() {
+                            const req = {};
+                            queueMicrotask(() => {
+                                const rows = [{id: 10}, {id: 20}];
+                                let i = 0;
+                                const step = () => {
+                                    if (i < rows.length) {
+                                        const value = rows[i++];
+                                        req.onsuccess({target: {result: {value, continue() { cursorSteps++; step(); }}}});
+                                    } else {
+                                        req.onsuccess({target: {result: null}});
+                                    }
+                                };
+                                step();
+                            });
+                            return req;
+                        },
+                    };
+                },
+            };
+        },
+    }, (error, data) => cursorCalls.push({error, data}));
+    await new Promise(resolve => queueMicrotask(resolve));
+    assert.equal(cursorSteps, 2);
+    assert.equal(cursorCalls.length, 1);
+    assert.deepEqual(JSON.parse(JSON.stringify(cursorCalls[0].data)), {status: [{id: 10}, {id: 20}]});
+
+    // Empty database exports {} cleanly (via both exportToObject and exportToJsonString).
+    const emptyCalls = [];
+    importer.namespace.exportToObject({objectStoreNames: []}, (error, data) => emptyCalls.push({error, data}));
+    assert.equal(emptyCalls.length, 1);
+    assert.equal(emptyCalls[0].error, null);
+    assert.deepEqual(JSON.parse(JSON.stringify(emptyCalls[0].data)), {});
+    const emptyJsonCalls = [];
+    importer.namespace.exportToJsonString({objectStoreNames: []}, (error, json) => emptyJsonCalls.push({error, json}));
+    assert.equal(emptyJsonCalls.length, 1);
+    assert.equal(emptyJsonCalls[0].error, null);
+    assert.equal(emptyJsonCalls[0].json, '{}');
+
+    // Aborted/errored export transaction invokes callback only once.
+    const abortExportCalls = [];
+    let exportTx;
+    importer.namespace.exportToObject({
+        objectStoreNames: ['status'],
+        transaction() {
+            exportTx = {
+                error: new Error('export aborted'),
+                objectStore: () => ({getAll: () => ({})}),
+            };
+            return exportTx;
+        },
+    }, (error, data) => abortExportCalls.push({error, data}));
+    exportTx.onabort({target: exportTx});
+    exportTx.onerror({target: exportTx});
+    assert.equal(abortExportCalls.length, 1);
+    assert.match(abortExportCalls[0].error.message, /export aborted/);
+    assert.equal(abortExportCalls[0].data, null);
+}
+
 const importedFiles = [];
 const opened = [];
 const closed = [];
@@ -62,18 +192,22 @@ const dexieModule = new vm.SyntheticModule(['default'], function () {
         close() { closed.push(this.name); }
     });
 }, {context});
-const ioModule = new vm.SyntheticModule(['importFromJsonString', 'exportToJsonString'], function () {
-    this.setExport('importFromJsonString', (db, json, callback) => {
-        importedFiles.push({db, data: JSON.parse(json)});
+const ioModule = new vm.SyntheticModule(['importFromObject', 'exportToObject'], function () {
+    this.setExport('importFromObject', (db, data, callback) => {
+        assert.equal(typeof data, 'object', 'Storage.restore must pass pre-parsed object to importFromObject');
+        importedFiles.push({db, data});
         callback(null);
     });
-    this.setExport('exportToJsonString', (db, callback) => callback(null, JSON.stringify(db === 'tofu' ? {db, account:[{userId:1, username:'kept', cookies:{dbcl2:'SECRET_COOKIE'}}], job:[{id:42,userId:1,created:7,tasks:[{session:{cookies:{ck:'SECRET_CK'}}}]}]} : {db})));
+    this.setExport('exportToObject', (db, callback) => callback(null, db === 'tofu' ? {db, account:[{userId:1, username:'kept', cookies:{dbcl2:'SECRET_COOKIE'}}], job:[{id:42,userId:1,created:7,tasks:[{session:{cookies:{ck:'SECRET_CK'}}}]}]} : {db}));
 }, {context});
+let unzipCalls = 0;
+let decodedValues = [];
 const zipModule = new vm.SyntheticModule(['strToU8', 'strFromU8', 'zip', 'unzip'], function () {
     this.setExport('strToU8', value => value);
-    this.setExport('strFromU8', value => value);
+    this.setExport('strFromU8', value => { decodedValues.push(value); return value; });
     this.setExport('zip', (data, callback) => callback(null, data));
     this.setExport('unzip', (data, options, callback) => {
+        unzipCalls++;
         callback(null, Object.fromEntries(Object.entries(data).filter(([name]) => options.filter({name}))));
     });
 }, {context});
@@ -129,7 +263,11 @@ const archive = {
     'tofu.json': JSON.stringify({account: [{userId: 123}], job: [{id: 77, tasks: ['must not resume']}] }),
     'tofu[123].json': JSON.stringify({following: [{id: 1, version: 90}], version: [{table: 'following', version: 90}]}),
 };
+unzipCalls = 0;
+decodedValues = [];
 const result = await storage.restore(archive, () => {});
+assert.equal(unzipCalls, 1, 'Storage.restore must unzip the archive once');
+assert.equal(decodedValues.filter(value => value === archive['tofu[123].json']).length, 1, 'each account JSON must be decoded and parsed once');
 assert.equal(result.successes.length, 1);
 assert.equal(result.failures.length, 0);
 assert.equal(accounts.has(123), true);
@@ -147,7 +285,9 @@ const partialArchive = {
     'tofu[124].json': '{broken', 'tofu[125].json': '{}',
 };
 const progressValues=[];
+unzipCalls = 0;
 const partialResult=await storage.restore(partialArchive,value=>progressValues.push(value));
+assert.equal(unzipCalls, 1, 'multi-account restore must still unzip the archive once');
 assert.equal(partialResult.successes.length,1);assert.equal(partialResult.failures.length,1);
 assert.equal(partialResult.successes[0].database,'tofu[125]');assert.equal(accounts.get(125).cookies,undefined);
 assert.equal(progressValues.at(-1),1);
@@ -237,6 +377,49 @@ assert.equal(panel.toggle('unknown"]'), false);
 assert.equal(contents[0].classList.contains('is-hidden'), false);
 assert.equal(panel.toggle('service'), true);
 assert.equal(panel.activeTab, contents[1]);
+
+// TabPanel must mark tab wrapper <li> elements as role="presentation" so role="tablist" owns role="tab" directly.
+const tabListAttrs = new Map();
+const tabListEl = {setAttribute: (k, v) => tabListAttrs.set(k, v)};
+const richTabs = ['general', 'service'].map((name, index) => {
+    const itemAttrs = new Map();
+    const linkAttrs = new Map();
+    const link = {
+        setAttribute: (k, v) => linkAttrs.set(k, v),
+        closest: selector => selector === 'ul' ? tabListEl : null,
+        addEventListener: () => {},
+        attrs: linkAttrs,
+    };
+    const item = {
+        dataset: {tab: name},
+        classList: classList(...(index ? [] : ['is-active'])),
+        querySelector: selector => selector === 'a' ? link : null,
+        attrs: itemAttrs,
+        link,
+    };
+    if (index === 0) item.setAttribute = (k, v) => itemAttrs.set(k, v);
+    return item;
+});
+const richContents = ['general', 'service'].map(name => {
+    const attrs = new Map();
+    return {getAttribute: () => name, setAttribute: (k, v) => attrs.set(k, v), classList: classList('is-hidden'), attrs};
+});
+const richTabContext = vm.createContext({
+    EventTarget, Event, location: {hash: ''}, window: {addEventListener: () => {}},
+    $: selector => collection(selector === '.tabs' ? richTabs : richContents),
+});
+const richTabModule = new vm.SourceTextModule(source('ui/tab.js'), {context: richTabContext});
+await richTabModule.link(() => {});
+await richTabModule.evaluate();
+new richTabModule.namespace.default('.tabs', '.contents');
+assert.equal(tabListAttrs.get('role'), 'tablist');
+assert.equal(richTabs[0].attrs.get('role'), 'presentation');
+assert.equal(richTabs[0].link.attrs.get('role'), 'tab');
+assert.equal(richTabs[0].link.attrs.get('aria-selected'), 'true');
+assert.equal(richTabs[0].link.attrs.get('tabindex'), '0');
+assert.equal(richTabs[1].link.attrs.get('role'), 'tab');
+assert.equal(richTabs[1].link.attrs.get('aria-selected'), 'false');
+assert.equal(richTabs[1].link.attrs.get('tabindex'), '-1');
 
 // Ratings in imported or older backups need not already be JavaScript numbers.
 context.location = {search: '?123'};
