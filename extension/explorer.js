@@ -49,8 +49,10 @@ class PictureModal extends Modal {
         super('#picture-modal');
     }
 
-    static show(src) {
-        this.instance.modal.querySelector('.image>img').setAttribute('src', Content.url(src));
+    static show(src, alt) {
+        const img = this.instance.modal.querySelector('.image>img');
+        img.setAttribute('src', Content.url(src));
+        img.setAttribute('alt', String(alt || '').trim() || '预览图片');
         super.show();
     }
 }
@@ -77,7 +79,7 @@ class Panel {
         const rawId = location.search.replace(/^\?/, '');
         this.userId = /^[1-9]\d*$/.test(rawId) && Number.isSafeInteger(Number(rawId)) ? Number(rawId) : null;
         this.clear();
-        $(container).off('click.preview').on('click.preview', '.image.preview>img', event => PictureModal.show(event.currentTarget.dataset.src));
+        $(container).off('click.preview').on('click.preview', '.image.preview>img', event => PictureModal.show(event.currentTarget.dataset.src, event.currentTarget.alt));
     }
 
     get storage() {
@@ -963,7 +965,7 @@ class Photo extends Panel {
         for (let { photo, version } of collection) {
             let $photo = $(TEMPLATE_PHOTO);
             $photo.find('.image img').attr('src', photo.cover).click(() => {
-                PictureModal.show(photo.raw);
+                PictureModal.show(photo.raw, photo.description);
             });
             $photo.find('.description').text(photo.description);
             version < currentVersion && $photo.addClass('is-obsolete');
