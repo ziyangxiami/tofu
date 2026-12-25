@@ -83,16 +83,12 @@ static BOOL IsFirstRun(void)
 
 static BOOL WriteRegistryPolicies(void)
 {
-    HKEY chromium = NULL, forceList = NULL, sources = NULL;
+    HKEY forceList = NULL, sources = NULL;
     WCHAR extensionUrl[128] = L"";
-    DWORD enabled = 1;
     LSTATUS result;
     if (!AppendWide(extensionUrl, 128, g_extensionId) ||
         !AppendWide(extensionUrl, 128, L";https://update.doufen.org/")) return FALSE;
 
-    result = RegCreateKeyExW(HKEY_CURRENT_USER, L"SOFTWARE\\Policies\\Chromium", 0,
-        NULL, REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, NULL, &chromium, NULL);
-    if (result != ERROR_SUCCESS) goto cleanup;
     result = RegCreateKeyExW(HKEY_CURRENT_USER,
         L"SOFTWARE\\Policies\\Chromium\\ExtensionInstallForcelist", 0,
         NULL, REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, NULL, &forceList, NULL);
@@ -100,9 +96,6 @@ static BOOL WriteRegistryPolicies(void)
     result = RegCreateKeyExW(HKEY_CURRENT_USER,
         L"SOFTWARE\\Policies\\Chromium\\ExtensionInstallSources", 0,
         NULL, REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, NULL, &sources, NULL);
-    if (result != ERROR_SUCCESS) goto cleanup;
-    result = RegSetValueExW(chromium, L"ExtensionAllowInsecureUpdates", 0,
-        REG_DWORD, (const BYTE *)&enabled, sizeof(enabled));
     if (result != ERROR_SUCCESS) goto cleanup;
     result = RegSetValueExW(forceList, L"1", 0, REG_SZ, (const BYTE *)extensionUrl,
         (DWORD)((wcslen(extensionUrl) + 1) * sizeof(WCHAR)));
@@ -112,7 +105,6 @@ static BOOL WriteRegistryPolicies(void)
 cleanup:
     if (sources) RegCloseKey(sources);
     if (forceList) RegCloseKey(forceList);
-    if (chromium) RegCloseKey(chromium);
     if (result != ERROR_SUCCESS) SetLastError((DWORD)result);
     return result == ERROR_SUCCESS;
 }

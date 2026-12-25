@@ -42,4 +42,14 @@ await assert.rejects(Settings.load({'service.debug':false}),/sync unavailable/);
 chrome.storage.sync.set=(_,callback)=>callback();await Settings.save({'service.debug':false});
 chrome.storage.sync.get=(_,callback)=>callback({});
 assert.equal((await Settings.load({'service.debug':false}))['service.debug'],false);
-console.log('UI state regression: RPC reconnection, no mutation replay, timeout cleanup and settings error propagation passed.');
+for (const page of ['backup.html', 'options.html', 'explorer.html']) {
+    const html = readFileSync(resolve(root, page), 'utf8');
+    const match = html.match(/<div class="navbar-brand">\s*<a\b([^>]*)>([\s\S]*?)<\/a>/);
+    assert(match, `${page} must render a navbar-brand link`);
+    const [, attrs, inner] = match;
+    assert(!/\baria-label\s*=/.test(attrs), `${page} navbar brand link must not override visible text with aria-label`);
+    assert(/\bhref="backup\.html"/.test(attrs), `${page} navbar brand link must navigate to backup.html`);
+    assert(inner.includes('<img src="images/icon-48x48.png" alt="">'), `${page} navbar brand icon must remain decorative (alt="")`);
+    assert(inner.includes('<span class="brand-name">豆伴</span> <span class="brand-note">我的豆瓣档案</span>'), `${page} navbar brand spans must be separated by whitespace`);
+}
+console.log('UI state regression: RPC reconnection, no mutation replay, timeout cleanup, settings error propagation and navbar brand naming passed.');

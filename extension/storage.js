@@ -1,6 +1,6 @@
 'use strict';
 import Dexie from './vendor/dexie.js';
-import { importFromJsonString, exportToJsonString } from './vendor/IDBExportImport.js';
+import { importFromObject, exportToObject } from './vendor/IDBExportImport.js';
 import * as fflate from './vendor/fflate.js';
 
 const DB_NAME = 'tofu';
@@ -49,7 +49,98 @@ const SCHEMA_LOCAL = [
     {
         board: 'id',
     },
+    {
+        note: 'id, version, [sortTime+id]',
+        interest: 'id, &subject, [type+status], [type+status+version], [podcastSub+podcastSortTime+id]',
+    },
 ];
+
+function computeNoteSortTime(note) {
+    return String(note?.create_time || '');
+}
+
+function applyNoteIndexFields(row) {
+    if (!row || typeof row !== 'object') return;
+    row.sortTime = computeNoteSortTime(row.note);
+}
+
+function isSubscribedPodcast(type, status, interest) {
+    return type === 'podcast' && (status === 'mark' || Boolean(interest?.subscribed));
+}
+
+function computePodcastSortTime(interest) {
+    return String(interest?.subscribe_time || interest?.create_time || '');
+}
+
+function applyInterestIndexFields(row) {
+    if (!row || typeof row !== 'object') return;
+    if (isSubscribedPodcast(row.type, row.status, row.interest)) {
+        row.podcastSub = 1;
+        row.podcastSortTime = computePodcastSortTime(row.interest);
+    } else {
+        delete row.podcastSub;
+        delete row.podcastSortTime;
+    }
+}
+
+function registerLocalIndexHooks(db) {
+    db.note.hook('creating', (primKey, obj) => {
+        applyNoteIndexFields(obj);
+    });
+    db.note.hook('updating', (modifications, primKey, obj) => {
+        const nextNote = Object.prototype.hasOwnProperty.call(modifications, 'note')
+            ? modifications.note
+            : obj.note;
+        const createTime = Object.prototype.hasOwnProperty.call(modifications, 'note.create_time')
+            ? modifications['note.create_time']
+            : nextNote?.create_time;
+        return { sortTime: String(createTime || '') };
+    });
+    db.interest.hook('creating', (primKey, obj) => {
+        applyInterestIndexFields(obj);
+    });
+    db.interest.hook('updating', (modifications, primKey, obj) => {
+        const nextType = Object.prototype.hasOwnProperty.call(modifications, 'type')
+            ? modifications.type
+            : obj.type;
+        const nextStatus = Object.prototype.hasOwnProperty.call(modifications, 'status')
+            ? modifications.status
+            : obj.status;
+        const baseInterest = Object.prototype.hasOwnProperty.call(modifications, 'interest')
+            ? modifications.interest
+            : obj.interest;
+        const subscribed = Object.prototype.hasOwnProperty.call(modifications, 'interest.subscribed')
+            ? modifications['interest.subscribed']
+            : baseInterest?.subscribed;
+        const subscribeTime = Object.prototype.hasOwnProperty.call(modifications, 'interest.subscribe_time')
+            ? modifications['interest.subscribe_time']
+            : baseInterest?.subscribe_time;
+        const createTime = Object.prototype.hasOwnProperty.call(modifications, 'interest.create_time')
+            ? modifications['interest.create_time']
+            : baseInterest?.create_time;
+        if (isSubscribedPodcast(nextType, nextStatus, { subscribed })) {
+            return {
+                podcastSub: 1,
+                podcastSortTime: String(subscribeTime || createTime || ''),
+            };
+        }
+        return {
+            podcastSub: undefined,
+            podcastSortTime: undefined,
+        };
+    });
+}
+
+async function backfillLocalIndexes(db) {
+    await db.transaction('rw', db.note, db.interest, async () => {
+        await db.note.toCollection().modify(row => {
+            applyNoteIndexFields(row);
+        });
+        await db.interest.toCollection().modify(row => {
+            applyInterestIndexFields(row);
+        });
+    });
+}
 
 
 /**
@@ -90,8 +181,19 @@ export default class Storage {
     getNamedLocalDb(name) {
         let db = new Dexie(name);
         for (let i = 1; i < SCHEMA_LOCAL.length; i ++) {
-            db.version(i).stores(SCHEMA_LOCAL[i]);
+            let version = db.version(i).stores(SCHEMA_LOCAL[i]);
+            if (i === 5) {
+                version.upgrade(async tx => {
+                    await tx.table('note').toCollection().modify(row => {
+                        applyNoteIndexFields(row);
+                    });
+                    await tx.table('interest').toCollection().modify(row => {
+                        applyInterestIndexFields(row);
+                    });
+                });
+            }
         }
+        registerLocalIndexHooks(db);
         return db;
     }
 
@@ -270,32 +372,30 @@ export default class Storage {
                     dbFiles.push(database);
                 }
                 let db = new Dexie(database);
-                let dbJson;
+                let data;
                 try {
                     await db.open();
-                    dbJson = await new Promise((resolve, reject) => {
-                        exportToJsonString(db.backendDB(), (error, jsonString) => {
+                    data = await new Promise((resolve, reject) => {
+                        exportToObject(db.backendDB(), (error, exportObject) => {
                             if (error) {
                                 reject(error);
                             } else {
-                                resolve(jsonString);
+                                resolve(exportObject);
                             }
-                        })
+                        });
                     });
                 } finally {
                     db.close();
                 }
                 if (database === DB_NAME) {
-                    const data = JSON.parse(dbJson);
                     // Portable archives need profile metadata and the version
                     // sequence, never login cookies or resumable task sessions.
                     if (Array.isArray(data.account)) data.account = data.account.map(account => {
                         const {cookies, session, _session, ...profile} = account; return profile;
                     });
                     if (Array.isArray(data.job)) data.job = data.job.map(({id, userId, created}) => ({id, userId, created}));
-                    dbJson = JSON.stringify(data);
                 }
-                backupData[database + '.json'] = fflate.strToU8(dbJson);
+                backupData[database + '.json'] = fflate.strToU8(JSON.stringify(data));
                 onProgress(completed ++ / total);
             }
             backupData['database.json'] = fflate.strToU8(JSON.stringify({
@@ -329,30 +429,35 @@ export default class Storage {
         }
         this.constructor.isRestoring = true;
 
-        const unzipFile = function (filename) {
-            return new Promise((resolve, reject) => {
+        const globalDbFilename = `${DB_NAME}.json`;
+
+        try {
+            var successes = [];
+            var failures = [];
+            const unzippedFiles = await new Promise((resolve, reject) => {
                 fflate.unzip(zipBuffer, {
                     filter(file) {
-                        return file.name == filename
+                        return file.name === 'database.json' ||
+                            file.name === globalDbFilename ||
+                            /^tofu\[\d+\]\.json$/.test(file.name);
                     }
                 }, (error, data) => {
                     if (error) {
                         reject(error);
                     } else {
-                        resolve(data[filename]);
+                        resolve(data);
                     }
-                })
+                });
             });
-        };
-
-        try {
-            var successes = [];
-            var failures = [];
-            var unzippedFile = await unzipFile('database.json');
+            var unzippedFile = unzippedFiles['database.json'];
+            delete unzippedFiles['database.json'];
             if (!unzippedFile) throw '压缩包内未找到数据库信息';
 
             let dbMeta = JSON.parse(fflate.strFromU8(unzippedFile));
-            if (dbMeta?.global?.version != SCHEMA_GLOBAL.length || dbMeta?.local?.version != SCHEMA_LOCAL.length || !Array.isArray(dbMeta.local.files)) {
+            const localVersion = dbMeta?.local?.version;
+            if (dbMeta?.global?.version != SCHEMA_GLOBAL.length ||
+                !(localVersion >= 5 && localVersion <= SCHEMA_LOCAL.length && Number.isInteger(Number(localVersion))) ||
+                !Array.isArray(dbMeta.local.files)) {
                 throw '数据库版本不一致';
             };
 
@@ -360,8 +465,8 @@ export default class Storage {
             const total = dbMeta.local.files.length + 2;
             onProgress(completed ++ / total);
 
-            let globalDbFilename = `${DB_NAME}.json`;
-            unzippedFile = await unzipFile(globalDbFilename);
+            unzippedFile = unzippedFiles[globalDbFilename];
+            delete unzippedFiles[globalDbFilename];
             if (!unzippedFile) throw `压缩包缺失文件："${globalDbFilename}"`;
             let globalDb = JSON.parse(fflate.strFromU8(unzippedFile));
             if (!Array.isArray(globalDb?.account) || (globalDb.job !== undefined && !Array.isArray(globalDb.job))) throw new Error('备份账号目录格式错误');
@@ -383,7 +488,8 @@ export default class Storage {
                     try {
                         if (!Number.isSafeInteger(account?.userId) || account.userId <= 0) throw new Error('备份账号 ID 无效');
                         if (await this.global.account.get({userId: account.userId})) throw new Error('数据库已存在，未覆盖本地内容');
-                        const dbFile = await unzipFile(dbFilename);
+                        const dbFile = Object.prototype.hasOwnProperty.call(unzippedFiles, dbFilename) ? unzippedFiles[dbFilename] : undefined;
+                        delete unzippedFiles[dbFilename];
                         if (!dbFile) throw new Error('数据库文件缺失');
                         const localData = JSON.parse(fflate.strFromU8(dbFile));
                         if (!localData || Array.isArray(localData) || typeof localData !== 'object') throw new Error('数据库内容格式错误');
@@ -405,8 +511,11 @@ export default class Storage {
                         await localDb.open();
                         createdLocalDb = true;
                         await new Promise((resolve, reject) => {
-                            importFromJsonString(localDb.backendDB(), fflate.strFromU8(dbFile), error => error ? reject(error) : resolve());
+                            importFromObject(localDb.backendDB(), localData, error => error ? reject(error) : resolve());
                         });
+                        if (typeof localDb.transaction === 'function' && localDb.note && localDb.interest) {
+                            await backfillLocalIndexes(localDb);
+                        }
                         const {cookies, session, _session, ...profile} = account;
                         await this.global.account.put(profile);
                         createdLocalDb = false;

@@ -365,6 +365,7 @@ export default class Job extends EventTarget {
             if (snapshot?.published) {
                 task.completion = snapshot.result?.completion ?? task.completion;
                 task.total = snapshot.result?.total ?? task.total;
+                task.warning = snapshot.result?.warning ?? task.warning ?? null;
                 task.checkpoint = null;
             } else {
                 if (snapshot) {
@@ -384,7 +385,12 @@ export default class Job extends EventTarget {
             const outcome = snapshot?.published ? snapshot.result?.outcome || 'completed' :
                 (taskType === 'Annotation' && task.completion === 0 ? 'empty' : 'completed');
             if (snapshot && !snapshot.published) {
-                const publishedAt = await snapshot.commit({outcome, completion: task.completion, total: task.total});
+                const publishedAt = await snapshot.commit({
+                    outcome,
+                    completion: task.completion,
+                    total: task.total,
+                    warning: task.warning || null,
+                });
                 if (task.onPublished) await task.onPublished(publishedAt);
             } else if (snapshot?.published && task.onPublished) {
                 await task.onPublished(snapshot.publishedAt);
@@ -454,6 +460,15 @@ export default class Job extends EventTarget {
      * @returns {string}
      */
     toJSON() {
+        let currentTask = null;
+        if (this._currentTask) {
+            let name = '';
+            try { name = this._currentTask.name || ''; } catch (_) {}
+            currentTask = {
+                taskType: this._currentTask.taskType || this._currentTask.constructor?.name || '',
+                name,
+            };
+        }
         return {
             targetUserId: this._targetUserId,
             localUserId: this._localUserId,
@@ -463,7 +478,7 @@ export default class Job extends EventTarget {
             _id: this._id,
             _session: this._session,
             _isRunning: this._isRunning,
-            _currentTask: this._currentTask ? this._currentTask.toJSON() : null,
+            _currentTask: currentTask,
             activeTaskTypes: [...this._activeTaskTypes],
             diagnosticRunId: this._diagnosticRunId,
             completedTaskTypes: this._completedTaskTypes,
@@ -495,7 +510,9 @@ export default class Job extends EventTarget {
             json._currentTask = {...json._currentTask};
             delete json._currentTask.session;
             delete json._currentTask.targetUser;
-            json._currentTask.checkpoint = Job.slimCheckpoint(json._currentTask.checkpoint);
+            if ('checkpoint' in json._currentTask) {
+                json._currentTask.checkpoint = Job.slimCheckpoint(json._currentTask.checkpoint);
+            }
         }
         return json;
     }
@@ -518,10 +535,8 @@ export default class Job extends EventTarget {
         job._errorMessage = json.error || null;
         job._emptyTasks = Array.isArray(json.emptyTasks) ? json.emptyTasks : [];
         job._failedTasks = Array.isArray(json.failedTasks) ? json.failedTasks : [];
-        job._currentTask = json._currentTask ? taskFromJSON(json._currentTask, fetch, service.logger, storage) : null;
-
         // 恢复任务
-        for (let taskJson of json.tasks) {
+        for (let taskJson of json.tasks || []) {
             const task = taskFromJSON(
                 taskJson,
                 fetch, // 传入 fetch
@@ -529,6 +544,15 @@ export default class Job extends EventTarget {
                 storage // 传入 storage
             );
             job.addTask(task);
+        }
+
+        if (json._currentTask) {
+            const matched = json._currentTask.taskType
+                ? job._tasks.find(task => task.constructor.name === json._currentTask.taskType)
+                : null;
+            job._currentTask = matched || taskFromJSON(json._currentTask, fetch, service.logger, storage);
+        } else {
+            job._currentTask = null;
         }
 
         return job;

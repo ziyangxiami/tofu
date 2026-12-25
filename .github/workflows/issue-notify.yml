@@ -124,8 +124,8 @@ jobs:
                       raise SystemExit(f'Feishu webhook returned error: {resp_body}')
 
           if bark_url:
-              bark_title = urllib.parse.quote(f'[{repo}] #{number} {title}'[:100])
-              bark_body = urllib.parse.quote(f'@{actor}: {preview[:160]}')
+              bark_title = urllib.parse.quote(f'[{repo}] #{number} {title}'[:100], safe='')
+              bark_body = urllib.parse.quote(f'@{actor}: {preview[:160]}', safe='')
               target = bark_url.rstrip('/') + f'/{bark_title}/{bark_body}?url=' + urllib.parse.quote(url, safe='')
               with urllib.request.urlopen(target, timeout=15) as resp:
                   print('Bark response:', resp.status, resp.read().decode('utf-8', errors='replace'))

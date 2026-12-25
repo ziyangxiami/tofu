@@ -199,6 +199,50 @@ assert.deepEqual(savedDoulists.map(row => row.id), [22]);
 assert.equal(recoveredDoulist.completion, 1);
 assert.equal(doulistVersions.at(-1)?.version, 6);
 assert(doulistWarnings.some(msg => msg.includes('missing ID') && msg.includes('https://www.douban.com/other/')));
+assert.match(recoveredDoulist.warning, /跳过 1 个无效豆列/);
+
+const recoveredFromAltIds = [];
+const fetchedDoulistUrls = [];
+const altIdDoulist = new Doulist();
+Object.assign(altIdDoulist, {
+    jobId: 62, diagnosticRunId: 'run-alt-id-doulist',
+    targetUser: {id: 1, owned_doulist_count: 0, following_doulist_count: 4},
+    session: doulist.session,
+    logger: {debug() {}, warning() {}, error() {}},
+    storage: {
+        table: () => ({put: async () => {}}),
+        doulist: {
+            get: async id => { assert(Number.isSafeInteger(id)); return null; },
+            put: async row => recoveredFromAltIds.push(row),
+        },
+        doulistItem: doulist.storage.doulistItem,
+    },
+    parseHTML: doulist.parseHTML,
+    fetch: async url => {
+        if (url.includes('owned_doulists')) {
+            return {status: 200, json: async () => ({total: 0, doulists: []})};
+        }
+        if (url.includes('following_doulists')) {
+            return {status: 200, json: async () => ({total: 4, doulists: [
+                {title: 'from sharing_url', desc: '', url: 'https://m.douban.com/doulist/33/', sharing_url: 'https://m.douban.com/doulist/33/?dt_dapp=1'},
+                {title: 'from uri', desc: '', uri: 'douban://douban.com/doulist/44?from=app'},
+                {id: 'subject_collection_1', title: 'evil host', desc: '', sharing_url: 'https://evil.example/doulist/99/'},
+                {title: 'deleted list', desc: '', uri: 'douban://douban.com/subject_collection/movie_top250'},
+            ]})};
+        }
+        fetchedDoulistUrls.push(url);
+        return {status: 200, text: async () => '<html></html>'};
+    },
+});
+await altIdDoulist.run();
+assert.deepEqual(recoveredFromAltIds.map(row => row.id), [33, 44]);
+assert.deepEqual(fetchedDoulistUrls, [
+    'https://www.douban.com/doulist/33/?start=0',
+    'https://www.douban.com/doulist/44/?start=0',
+]);
+assert.equal(altIdDoulist.completion, 2);
+assert.equal(altIdDoulist.total, 4);
+assert.match(altIdDoulist.warning, /跳过 2 个无效豆列、0 条无效条目.*已保存 2 个有效豆列/);
 
 const allInvalidDoulist = new Doulist();
 Object.assign(allInvalidDoulist, {
@@ -305,12 +349,58 @@ const service = {logger: {debug: () => {}}, saveState: async () => {}};
 const job = new Job(service, 1, 1, true);
 job._id = 9;
 job.addTask(resumedAnnotation);
+job._currentTask = resumedAnnotation;
 job._completedTaskTypes = ['Annotation'];
-const restoredJob = Job.fromJSON(JSON.parse(JSON.stringify(job.toJSON())), service, checkpointStorage);
+const serializedJob = JSON.parse(JSON.stringify(job.toJSON()));
+assert.deepEqual(serializedJob._currentTask, {taskType: 'Annotation', name: '笔记'});
+const restoredJob = Job.fromJSON(serializedJob, service, checkpointStorage);
 assert.equal(restoredJob.tasks[0].constructor.name, 'Annotation');
+assert.equal(restoredJob.currentTask, restoredJob.tasks[0], '_currentTask must resolve to the matching task instance in tasks');
 assert.equal(restoredJob._completedTaskTypes[0], 'Annotation');
+const legacyJobJson = {...serializedJob, _currentTask: resumedAnnotation.toJSON(), tasks: []};
+const legacyRestoredJob = Job.fromJSON(legacyJobJson, service, checkpointStorage);
+assert.equal(legacyRestoredJob.currentTask.constructor.name, 'Annotation');
 await restoredJob.run();
 assert(!restoredJob._failedTasks.length);
+
+// Annotation.crawlWebpage keeps full visited Set in memory while bounding checkpoint.visited to 50 URLs.
+const boundedCheckpoints = [];
+const boundedAnnotation = new Annotation();
+Object.assign(boundedAnnotation, {
+    jobId: 8, diagnosticRunId: 'run-bounded-annotation',
+    targetUser: {id: 1}, session: annotation.session, isOtherUser: false,
+    total: 0, completion: 0, logger: annotation.logger, storage: checkpointStorage,
+    checkpoint: {kind: 'annotation-web', nextURL: 'https://book.douban.com/people/1/annotation/?start=0', visited: [], saved: 0, pages: 0, lastPageSignature: ''},
+    saveCheckpoint: async () => { if (boundedAnnotation.checkpoint) boundedCheckpoints.push(JSON.parse(JSON.stringify(boundedAnnotation.checkpoint))); },
+    fetchWebAnnotation: async () => ({fulltext: '<p>note</p>', create_time: '2026-01-01', read_count: 1, rating: null}),
+    parseHTML: html => {
+        const pageNum = Number(html);
+        return {
+            querySelectorAll: selector => selector === '.annotations-item' ? [{
+                querySelector: sel => sel === '.annotations-context>h3>a' ? {getAttribute: () => '/annotation/1/', textContent: 'Book'} : null,
+                querySelectorAll: sel => sel === '.rnotes>li.item' ? [{
+                    querySelector: itemSel => itemSel === 'h5>a' ? {getAttribute: () => `https://book.douban.com/annotation/${1000 + pageNum}/`, textContent: `Note ${pageNum}`} : null,
+                }] : [],
+            }] : [],
+            querySelector: selector => {
+                if (selector === '.paginator .next a' && pageNum < 65) {
+                    return {getAttribute: () => `?start=${(pageNum + 1) * 10}`};
+                }
+                return null;
+            },
+        };
+    },
+    fetch: async url => {
+        const start = Number(new URL(url).searchParams.get('start') || 0);
+        return {status: 200, url, text: async () => String(start / 10)};
+    },
+});
+await boundedAnnotation.crawlWebpage(8);
+assert.equal(boundedCheckpoints.length, 66);
+assert(boundedCheckpoints.every(cp => cp.visited.length <= 50), 'checkpoint.visited must be bounded to 50 URLs');
+assert.equal(boundedCheckpoints.at(-1).visited.length, 50);
+assert.equal(boundedCheckpoints.at(-1).visited[0], 'https://book.douban.com/people/1/annotation/?start=160');
+assert.equal(boundedCheckpoints.at(-1).visited.at(-1), 'https://book.douban.com/people/1/annotation/?start=650');
 
 await recordDiagnostic('run-annotation', 'task.finished', {
     task: 'Annotation', outcome: 'completed', count: 1,
@@ -332,21 +422,36 @@ await recordDiagnostic('run-validation', 'doulist.api', {
     task: 'Doulist', listType: 'owned', reason: 'empty_response',
     pages: 1, attempt: 2, apiTotal: 55, apiGroups: 0,
 });
+await recordDiagnostic('run-validation', 'doumail.loadmore', {
+    task: 'Doumail', reason: 'api_error', pages: 2, count: 10, failedCount: 1,
+    err: 'raw-secret-doumail-error', html: '<div>private-doumail-body</div>',
+    targetId: '998877', url: 'https://www.douban.com/doumail/998877/',
+});
+await recordDiagnostic('run-validation', 'doumail.loadmore', {
+    task: 'Doumail', reason: 'http_error', status: 500, pages: 1, count: 3, failedCount: 0,
+});
 const report = await getDiagnosticReport();
 assert(report.entries.some(entry => entry.event === 'doulist.missing_tags' && entry.count === 1));
 assert(report.entries.some(entry => entry.event === 'doulist.api' && entry.listType === 'owned' && entry.apiGroups === 1));
 assert(report.entries.some(entry => entry.event === 'annotation.fallback' && entry.count === 1));
 assert(report.entries.some(entry => entry.event === 'annotation.fallback' && entry.count === 0));
 assert(report.entries.some(entry => entry.event === 'doulist.api' && entry.reason === 'invalid_response'));
-assert(report.entries.some(entry => entry.event === 'doulist.invalid_id' && entry.listType === 'following'));
+assert(report.entries.some(entry => entry.event === 'doulist.invalid_id' && entry.listType === 'following' && entry.idType === 'missing'));
+assert(report.entries.some(entry => entry.event === 'doulist.invalid_id' && entry.listType === 'following' && entry.idType === 'string'));
+assert(report.entries.some(entry => entry.event === 'doulist.id_recovered' && entry.listType === 'following' && entry.count === 1));
 assert(report.entries.some(entry => entry.event === 'annotation.page' && entry.pages === 1));
 assert(report.entries.some(entry => entry.event === 'task.skipped' && entry.task === 'Annotation'));
 assert(report.entries.some(entry => entry.errorType === 'DataError'));
 assert(report.entries.some(entry => entry.errorLocation === 'tasks/doulist.js:14'));
 assert(report.entries.some(entry => entry.event === 'photo.invalid_id' && entry.idType === 'string' && entry.pages === 1));
 assert(report.entries.some(entry => entry.event === 'doulist.api' && entry.attempt === 2 && entry.pages === 1 && entry.apiTotal === 55 && entry.apiGroups === 0));
+assert(report.entries.some(entry => entry.event === 'doumail.loadmore' && entry.task === 'Doumail' && entry.reason === 'api_error' && entry.pages === 2 && entry.count === 10 && entry.failedCount === 1));
+assert(report.entries.some(entry => entry.event === 'doumail.loadmore' && entry.task === 'Doumail' && entry.reason === 'http_error' && entry.status === 500 && entry.pages === 1 && entry.count === 3 && entry.failedCount === 0));
 const exported = JSON.stringify(report);
 assert(!exported.includes('secret-cookie'));
 assert(!exported.includes('private backup content'));
 assert(!exported.includes('secret.example'));
+assert(!exported.includes('raw-secret-doumail-error'));
+assert(!exported.includes('private-doumail-body'));
+assert(!exported.includes('998877'));
 console.log('backup regression: passed');
