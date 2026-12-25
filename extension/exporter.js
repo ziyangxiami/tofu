@@ -13,8 +13,7 @@ export function compareInterestRows(a, b, {useSubscribeTime = false} = {}) {
     const tB = String(useSubscribeTime
         ? (b?.interest?.subscribe_time || b?.interest?.create_time || '')
         : (b?.interest?.create_time || ''));
-    const cmp = tB.localeCompare(tA);
-    if (cmp !== 0) return cmp;
+    if (tA !== tB) return tB < tA ? -1 : 1;
     const idA = Number(a?.id);
     const idB = Number(b?.id);
     return (Number.isFinite(idB) ? idB : 0) - (Number.isFinite(idA) ? idA : 0);

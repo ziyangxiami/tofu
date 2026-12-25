@@ -488,19 +488,26 @@ class Interest extends SegmentsPanel {
         }
         let currentVersion = versionInfo.version;
         let useSubscribeTime = this.type === 'podcast' && this.status === 'mark';
+        let cacheKey = `${currentVersion}:${versionInfo.updated || ''}:${this.type}:${this.status}`;
         let rows;
-        if (useSubscribeTime) {
-            let [marked, listened] = await Promise.all([
-                storage.local.interest.where({ type: 'podcast', status: 'mark' }).toArray(),
-                storage.local.interest.where({ type: 'podcast', status: 'done' }).toArray(),
-            ]);
-            rows = [...marked, ...listened.filter(row => row?.interest?.subscribed)];
+        if (this._sortedCacheKey === cacheKey && Array.isArray(this._sortedRows)) {
+            rows = this._sortedRows;
         } else {
-            rows = await storage.local.interest
-                .where({ type: this.type, status: this.status })
-                .toArray();
+            if (useSubscribeTime) {
+                let [marked, listened] = await Promise.all([
+                    storage.local.interest.where({ type: 'podcast', status: 'mark' }).toArray(),
+                    storage.local.interest.where({ type: 'podcast', status: 'done' }).toArray(),
+                ]);
+                rows = [...marked, ...listened.filter(row => row?.interest?.subscribed)];
+            } else {
+                rows = await storage.local.interest
+                    .where({ type: this.type, status: this.status })
+                    .toArray();
+            }
+            rows.sort((a, b) => compareInterestRows(a, b, {useSubscribeTime}));
+            this._sortedCacheKey = cacheKey;
+            this._sortedRows = rows;
         }
-        rows.sort((a, b) => compareInterestRows(a, b, {useSubscribeTime}));
         if (!total) {
             total = rows.length;
         }
