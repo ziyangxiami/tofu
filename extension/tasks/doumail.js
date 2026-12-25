@@ -2,6 +2,7 @@
 import Task from '../services/Task.js';
 import TaskError from '../services/TaskError.js';
 import {numericId, htmlPageCount} from './_validation.js';
+import {bulkPutPage} from './_batch.js';
 import {recordDiagnostic} from '../services/diagnostics.js';
 
 
@@ -43,6 +44,7 @@ export default class Doumail extends Task {
                 });
                 throw new TaskError('豆邮分页未返回会话，已保留旧备份');
             }
+            const pageContacts = [];
             for (let contact of contacts) {
                 let operationAnchor = contact.querySelector('.operations>.post_link.report');
                 let userId = numericId(operationAnchor?.dataset?.id || operationAnchor?.getAttribute('data-id'), '豆邮联系人');
@@ -101,6 +103,7 @@ export default class Doumail extends Task {
                     // <html><body>; iterate the messages inside that wrapper.
                     let mailBody = doumailList.querySelector('body') || doumailList;
                     let messages = 0;
+                    const pageMessages = [];
                     for (let div of mailBody.children) {
                         if (div.classList && div.classList.contains('split-line')) {
                             lastDate = (div.innerText || div.text || '').trim();
@@ -117,7 +120,7 @@ export default class Doumail extends Task {
                             let content = div.querySelector('.content');
                             let contentSender = content ? content.querySelector('div.sender') : null;
                             contentSender && contentSender.remove();
-                            let doumail = {
+                            pageMessages.push({
                                 id: chatId,
                                 contact: userId,
                                 sender: {
@@ -127,17 +130,18 @@ export default class Doumail extends Task {
                                 },
                                 datetime: datetime,
                                 content: content ? content.innerHTML : '',
-                            };
-                            await this.storage.doumail.put(doumail);
+                            });
                         }
                     }
                     if (readMore && messages === 0) {
                         throw new TaskError('豆邮分页未返回消息，已保存此前内容');
                     }
+                    await bulkPutPage(this.storage, this.storage.doumail, pageMessages);
                 }
-                await this.storage.doumailContact.put(doumailContact);
+                pageContacts.push(doumailContact);
                 this.step();
             }
+            await bulkPutPage(this.storage, this.storage.doumailContact, pageContacts);
         }
         // pageCount * PAGE_SIZE is only an estimate while scanning. The last
         // page can have fewer contacts; do not inflate the final saved count.

@@ -3,6 +3,7 @@ import Task from '../services/Task.js';
 import TaskError from '../services/TaskError.js';
 import {recordDiagnostic} from '../services/diagnostics.js';
 import {pageStep, htmlPageCount, assertNotChallengePage} from './_validation.js';
+import {fetchRowsByKey, bulkPutPage, bulkUpsertPage} from './_batch.js';
 
 
 const PAGE_SIZE = 50;
@@ -112,6 +113,13 @@ export default class Doulist extends Task {
                 totals[type] = segmentTotal = total;
                 this.total = totals.owned + totals.following;
                 const step = pageStep(json, start, PAGE_SIZE, total);
+                const pageDoulistIds = [];
+                for (let doulist of json.doulists) {
+                    const id = this.doulistId(doulist);
+                    if (id !== null) pageDoulistIds.push(id);
+                }
+                const existingDoulists = await fetchRowsByKey(this.storage.doulist, pageDoulistIds, 'id');
+                const pageDoulistRows = [];
                 let typeIndex = 0;
                 for (let doulist of json.doulists) {
                     typeIndex++;
@@ -127,7 +135,7 @@ export default class Doulist extends Task {
                         });
                         continue;
                     }
-                    let doulistRow = await this.storage.doulist.get(doulistId);
+                    let doulistRow = existingDoulists.get(doulistId);
                     if (doulistRow) {
                         let lastVersion = doulistRow.version;
                         doulistRow.version = version;
@@ -144,6 +152,7 @@ export default class Doulist extends Task {
                             doulist: doulist,
                         };
                     }
+                    existingDoulists.set(doulistId, doulistRow);
                     const DOULIST_PAGE_SIZE = 25;
                     let doulistTotalPage = 1;
                     let doulistSavedItems = 0;
@@ -164,6 +173,7 @@ export default class Doulist extends Task {
                             throw new TaskError('豆列分页信息异常，已保存此前内容');
                         }
                         doulistTotalPage = parsedPages;
+                        const pageItems = [];
                         for (let item of html.querySelectorAll('.doulist-item')) {
                             let addBtn = item.querySelector('.lnk-doulist-add');
                             if (!addBtn) continue;
@@ -212,49 +222,57 @@ export default class Doulist extends Task {
                                     extra.status = status;
                                 } catch (e) { }
                             }
-                            let itemEntity = {
-                                id: parseInt(addBtn.dataset.id),
-                                type: itemTypes,
-                                category: itemCategory,
-                                category_name: addBtn.dataset.catename,
-                                url: addBtn.dataset.url,
-                                title: addBtn.dataset.title,
-                                can_view: addBtn.dataset.canview == 'True',
-                                is_url_subject: addBtn.dataset.isurlsubject == 'true',
-                                picture: addBtn.dataset.picture,
-                                abstract: itemAbstract ? (itemAbstract.innerText || itemAbstract.text || '') : null,
-                                source: itemSource,
-                                comment: commentBlockquote ? (commentBlockquote.innerText || commentBlockquote.text || '') : null,
-                                extra: extra,
-                            };
-                            let itemRow = await this.storage.doulistItem.get(itemId);
-                            if (itemRow) {
-                                let lastVersion = itemRow.version;
-                                itemRow.version = version;
-                                if (!this.compareDoulistItem(itemEntity, itemRow.item)) {
-                                    !itemRow.history && (itemRow.history = {});
-                                    itemRow.history[lastVersion] = itemRow.item;
-                                    itemRow.item = itemEntity;
+                            pageItems.push({
+                                itemId,
+                                itemEntity: {
+                                    id: parseInt(addBtn.dataset.id),
+                                    type: itemTypes,
+                                    category: itemCategory,
+                                    category_name: addBtn.dataset.catename,
+                                    url: addBtn.dataset.url,
+                                    title: addBtn.dataset.title,
+                                    can_view: addBtn.dataset.canview == 'True',
+                                    is_url_subject: addBtn.dataset.isurlsubject == 'true',
+                                    picture: addBtn.dataset.picture,
+                                    abstract: itemAbstract ? (itemAbstract.innerText || itemAbstract.text || '') : null,
+                                    source: itemSource,
+                                    comment: commentBlockquote ? (commentBlockquote.innerText || commentBlockquote.text || '') : null,
+                                    extra: extra,
+                                },
+                            });
+                        }
+                        await bulkUpsertPage(this.storage, this.storage.doulistItem, pageItems, {
+                            keyField: 'id',
+                            getKey: entry => entry.itemId,
+                            buildRow: (itemRow, {itemId, itemEntity}) => {
+                                if (itemRow) {
+                                    let lastVersion = itemRow.version;
+                                    itemRow.version = version;
+                                    if (!this.compareDoulistItem(itemEntity, itemRow.item)) {
+                                        !itemRow.history && (itemRow.history = {});
+                                        itemRow.history[lastVersion] = itemRow.item;
+                                        itemRow.item = itemEntity;
+                                    }
+                                    return itemRow;
                                 }
-                            } else {
-                                itemRow = {
+                                return {
                                     id: itemId,
                                     doulist: doulistId,
                                     version: version,
                                     item: itemEntity,
-                                }    
-                            }
-                            await this.storage.doulistItem.put(itemRow);
-                            doulistSavedItems++;
-                        }
+                                };
+                            },
+                        });
+                        doulistSavedItems += pageItems.length;
                     }
                     if (doulistInvalidItems > 0 && doulistSavedItems === 0) {
                         hasEmptyInvalidDoulist = true;
                     }
-                    await this.storage.doulist.put(doulistRow);
+                    pageDoulistRows.push(doulistRow);
                     savedLists++;
                     this.step();
                 }
+                await bulkPutPage(this.storage, this.storage.doulist, pageDoulistRows);
                 start += step;
             }
         }

@@ -2,6 +2,7 @@
 import Task from '../services/Task.js';
 import TaskError from '../services/TaskError.js';
 import {numericId, totalCount, htmlPageCount, assertNotChallengePage} from './_validation.js';
+import {fetchRowsByKey, bulkUpsertPage} from './_batch.js';
 import {recordDiagnostic} from '../services/diagnostics.js';
 
 
@@ -90,14 +91,26 @@ export default class Interest extends Task {
         return true;
     }
 
-    async processInterest(interest, version, type)
-    {
+    buildInterestRow(existingRow, interest, version, type, {fromWeb = false} = {}) {
         if (!interest || Object.keys(interest).length === 0) {
             throw new TaskError('标记接口返回无效数据');
         }
         let subjectId = numericId(interest.subject?.id, '条目');
         let interestId = numericId(interest.id, '标记');
-        let row = await this.storage.interest.get({ subject: subjectId });
+        if (fromWeb && existingRow?.interest) {
+            if (!interest.is_private && existingRow.interest.is_private) {
+                interest.is_private = existingRow.interest.is_private;
+            }
+            if (existingRow.interest.subject) {
+                interest.subject = {
+                    ...existingRow.interest.subject,
+                    ...interest.subject,
+                    rating: existingRow.interest.subject.rating,
+                    null_rating_reason: existingRow.interest.subject.null_rating_reason || interest.subject.null_rating_reason,
+                };
+            }
+        }
+        let row = existingRow;
         let replacedId = null;
         if (row) {
             let lastVersion = row.version;
@@ -127,6 +140,18 @@ export default class Interest extends Task {
                 interest: interest,
             };
         }
+        return {row, replacedId};
+    }
+
+    async processInterest(interest, version, type)
+    {
+        if (!interest || Object.keys(interest).length === 0) {
+            throw new TaskError('标记接口返回无效数据');
+        }
+        let subjectId = numericId(interest.subject?.id, '条目');
+        numericId(interest.id, '标记');
+        let existing = await this.storage.interest.get({ subject: subjectId });
+        let {row, replacedId} = this.buildInterestRow(existing, interest, version, type);
         if (replacedId !== null) {
             // The subject has a unique index. Replacing its primary key needs a
             // short local transaction so a failed put cannot delete the backup.
@@ -213,6 +238,7 @@ export default class Interest extends Task {
                 });
                 throw new TaskError(`${cfg.label}标记公开页面第 ${page} 页未返回任何条目，已保留旧备份`);
             }
+            const pageInterests = [];
             for (const item of parsedPage) {
                 const link = item.querySelector('.info h2 a, h2 a, .title a');
                 const href = (link?.getAttribute('href') || '').trim();
@@ -231,7 +257,7 @@ export default class Interest extends Task {
                     .replace(/\s+/g, ' ')
                     .replace(/\s*(想读|在读|读过|想看|在看|看过|想听|在听|听过)\s*$/, '')
                     .trim();
-                await save({
+                pageInterests.push({
                     id, status,
                     comment: (item.querySelector('.short-note .comment, .comment')?.textContent || '').trim(),
                     create_time: dateText,
@@ -244,8 +270,9 @@ export default class Interest extends Task {
                         pic: {normal: item.querySelector('.pic img')?.getAttribute('src') || ''},
                         null_rating_reason: '公开页面未提供评分',
                     },
-                }, true);
+                });
             }
+            await save(pageInterests, true);
             if (onPage) await onPage({page, seen: [...seen]});
         }
         if (expectedTotal > 0 && seen.size === 0) {
@@ -271,6 +298,7 @@ export default class Interest extends Task {
             const html = this.parseHTML(await response.text());
             assertNotChallengePage(html, '播客听过页面', response.url);
             if (!html.querySelector('.podcast-list') && !html.querySelector('.tabs')) return false;
+            const pageInterests = [];
             for (const item of html.querySelectorAll('.podcast-list .common-item')) {
                 const link = item.querySelector('.title a') || item.querySelector('.pic a');
                 const href = (link?.getAttribute?.('href') || '').trim();
@@ -279,8 +307,6 @@ export default class Interest extends Task {
                 const subjectId = numericId(match[1], '播客');
                 if (seenSubjects.has(subjectId)) continue;
                 seenSubjects.add(subjectId);
-                const previous = await this.storage.interest.get({subject: subjectId});
-                const id = previous?.id ? numericId(previous.id, '标记') : (PODCAST_SYNTHETIC_ID_BASE + subjectId);
                 const title = (link?.textContent || link?.text || '').replace(/\s+/g, ' ').trim();
                 const cover = item.querySelector('.pic img')?.getAttribute?.('src') || '';
                 const starClass = item.querySelector('.rating-star')?.getAttribute?.('class') || '';
@@ -297,8 +323,8 @@ export default class Interest extends Task {
                         }
                     }
                 }
-                await save({
-                    id,
+                pageInterests.push({
+                    id: null,
                     status: 'done',
                     comment,
                     create_time: dateText,
@@ -314,7 +340,14 @@ export default class Interest extends Task {
                         pic: {normal: cover, large: cover},
                         null_rating_reason: '公开页面未提供评分',
                     },
-                }, true);
+                });
+            }
+            if (pageInterests.length > 0) {
+                await save(pageInterests, true, {
+                    resolveId: (existing, interest) => existing?.id ?
+                        numericId(existing.id, '标记') :
+                        (PODCAST_SYNTHETIC_ID_BASE + numericId(interest.subject?.id, '播客')),
+                });
             }
             const nextLink = html.querySelector('.paginator .next a');
             const nextHref = nextLink ? (nextLink.getAttribute?.('href') || '').trim() : '';
@@ -351,6 +384,7 @@ export default class Interest extends Task {
                 return {savedCount: ids.size, declaredTotal: ids.size};
             }
             pages++;
+            const pageItems = [];
             for (const item of html.querySelectorAll('.podcast-list .common-item')) {
                 const link = item.querySelector('.title a') || item.querySelector('.pic a');
                 const href = (link?.getAttribute?.('href') || '').trim();
@@ -365,55 +399,68 @@ export default class Interest extends Task {
                     .replace(/\s+/g, ' ')
                     .replace(/\s*订阅\s*$/, '')
                     .trim();
-
-                // A podcast can be both listened ("done") and subscribed. Never
-                // overwrite a listened row's rating/comment under the unique
-                // &subject index; instead annotate it as subscribed.
-                if (savedSubjects.has(subjectId)) {
-                    const existing = await this.storage.interest.get({subject: subjectId});
-                    if (existing?.interest) {
-                        existing.interest.subscribed = true;
-                        if (subscribeDate) existing.interest.subscribe_time = subscribeDate;
-                        await this.storage.interest.put(existing);
-                    }
-                    continue;
+                pageItems.push({subjectId, title, href, cover, subscribeDate});
+            }
+            if (pageItems.length > 0) {
+                const pageNewIds = new Set();
+                const newlySaved = [];
+                await bulkUpsertPage(this.storage, this.storage.interest, pageItems, {
+                    keyField: 'subject',
+                    getKey: item => item.subjectId,
+                    buildRow: (existing, item) => {
+                        // A podcast can be both listened ("done") and subscribed. Never
+                        // overwrite a listened row's rating/comment under the unique
+                        // &subject index; instead annotate it as subscribed.
+                        if (savedSubjects.has(item.subjectId)) {
+                            if (existing?.interest) {
+                                existing.interest.subscribed = true;
+                                if (item.subscribeDate) existing.interest.subscribe_time = item.subscribeDate;
+                                return existing;
+                            }
+                            return null;
+                        }
+                        const id = existing?.id ? numericId(existing.id, '标记') : (PODCAST_SYNTHETIC_ID_BASE + item.subjectId);
+                        if (ids.has(id) || savedIds.has(id) || pageNewIds.has(id)) return null;
+                        const subjectMeta = existing?.interest?.subject ? {
+                            ...existing.interest.subject,
+                            id: String(item.subjectId),
+                            type: 'podcast',
+                            title: item.title || existing.interest.subject.title,
+                            url: item.href || existing.interest.subject.url,
+                            pic: item.cover ? {normal: item.cover, large: item.cover} : existing.interest.subject.pic,
+                        } : {
+                            id: String(item.subjectId),
+                            type: 'podcast',
+                            title: item.title,
+                            url: item.href,
+                            card_subtitle: '',
+                            pic: {normal: item.cover, large: item.cover},
+                            null_rating_reason: '订阅列表未提供评分',
+                        };
+                        const {row, replacedId} = this.buildInterestRow(existing, {
+                            id,
+                            status: 'mark',
+                            subscribed: true,
+                            subscribe_time: item.subscribeDate,
+                            create_time: item.subscribeDate,
+                            comment: '',
+                            rating: null,
+                            tags: [],
+                            is_private: false,
+                            subject: subjectMeta,
+                        }, this.jobId, 'podcast');
+                        pageNewIds.add(id);
+                        newlySaved.push({id, subjectId: item.subjectId});
+                        return {row, deleteKey: replacedId};
+                    },
+                });
+                for (const {id, subjectId} of newlySaved) {
+                    savedIds.set(id, subjectId);
+                    savedSubjects.set(subjectId, id);
+                    ids.add(id);
+                    this.step();
+                    if (this.completion > this.total) this.total = this.completion;
                 }
-
-                const previous = await this.storage.interest.get({subject: subjectId});
-                const id = previous?.id ? numericId(previous.id, '标记') : (PODCAST_SYNTHETIC_ID_BASE + subjectId);
-                if (ids.has(id) || savedIds.has(id)) continue;
-                const subjectMeta = previous?.interest?.subject ? {
-                    ...previous.interest.subject,
-                    id: String(subjectId),
-                    type: 'podcast',
-                    title: title || previous.interest.subject.title,
-                    url: href || previous.interest.subject.url,
-                    pic: cover ? {normal: cover, large: cover} : previous.interest.subject.pic,
-                } : {
-                    id: String(subjectId),
-                    type: 'podcast',
-                    title,
-                    url: href,
-                    card_subtitle: '',
-                    pic: {normal: cover, large: cover},
-                    null_rating_reason: '订阅列表未提供评分',
-                };
-                await this.processInterest({
-                    id,
-                    status: 'mark',
-                    subscribed: true,
-                    subscribe_time: subscribeDate,
-                    create_time: subscribeDate,
-                    comment: '',
-                    rating: null,
-                    tags: [],
-                    is_private: false,
-                    subject: subjectMeta,
-                }, this.jobId, 'podcast');
-                savedIds.set(id, subjectId);
-                savedSubjects.set(subjectId, id);
-                ids.add(id);
-                if (this.completion > this.total) this.total = this.completion;
             }
             const nextLink = html.querySelector('.paginator .next a');
             const nextHref = nextLink ? (nextLink.getAttribute?.('href') || '').trim() : '';
@@ -437,39 +484,110 @@ export default class Interest extends Task {
         let failedSlices = 0;
         let incompleteApi = false;
         let webFallbackRequired = Boolean(partial?.webFallbackRequired);
-        const save = async (interest, fromWeb = false) => {
-            const id = numericId(interest?.id, '标记');
-            const subject = numericId(interest?.subject?.id, '条目');
-            const subjectType = interest?.subject?.type;
+        const saveBatch = async (items, fromWeb = false, {resolveId = null} = {}) => {
+            if (!items || items.length === 0) return {newItems: 0, preloadedCount: 0};
             const allowedTypes = webConfig?.allowedSubjectTypes || new Set([type]);
-            if (interest.status !== status ||
-                (subjectType && !allowedTypes.has(subjectType)) ||
-                (savedIds.has(id) && savedIds.get(id) !== subject) ||
-                (savedSubjects.has(subject) && savedSubjects.get(subject) !== id)) {
-                throw new TaskError('标记接口返回重复、类型不符或不一致的条目，已保留旧备份');
-            }
-            // Repeated API pages cannot inflate progress. The public scan checks
-            // its own page identities before filling only the missing records.
-            if (ids.has(id)) return preloadedIds.has(id) ? 'preloaded' : false;
-            if (savedIds.has(id)) throw new TaskError('不同分类返回重复标记，已保留旧备份');
-            if (fromWeb) {
-                const previous = await this.storage.interest.get({subject});
-                if (previous?.interest) {
-                    if (!interest.is_private && previous.interest.is_private) {
-                        interest.is_private = previous.interest.is_private;
+            const validateAndClassify = (interest, id, subject, pageIds, pageSubjects) => {
+                const subjectType = interest?.subject?.type;
+                if (interest.status !== status ||
+                    (subjectType && !allowedTypes.has(subjectType)) ||
+                    (savedIds.has(id) && savedIds.get(id) !== subject) ||
+                    (savedSubjects.has(subject) && savedSubjects.get(subject) !== id) ||
+                    (pageIds.has(id) && pageIds.get(id) !== subject) ||
+                    (pageSubjects.has(subject) && pageSubjects.get(subject) !== id)) {
+                    throw new TaskError('标记接口返回重复、类型不符或不一致的条目，已保留旧备份');
+                }
+                // Repeated API pages cannot inflate progress. The public scan checks
+                // its own page identities before filling only the missing records.
+                if (ids.has(id)) return preloadedIds.has(id) ? 'preloaded' : 'skip';
+                if (pageIds.has(id)) return 'skip';
+                if (savedIds.has(id)) throw new TaskError('不同分类返回重复标记，已保留旧备份');
+                pageIds.set(id, subject);
+                pageSubjects.set(subject, id);
+                return 'save';
+            };
+
+            let preloadedCount = 0;
+            const toSave = [];
+            if (!resolveId) {
+                const pageIds = new Map();
+                const pageSubjects = new Map();
+                for (const interest of items) {
+                    const id = numericId(interest?.id, '标记');
+                    const subject = numericId(interest?.subject?.id, '条目');
+                    const action = validateAndClassify(interest, id, subject, pageIds, pageSubjects);
+                    if (action === 'preloaded') preloadedCount++;
+                    else if (action === 'save') toSave.push({interest, id, subject});
+                }
+                if (toSave.length > 0) {
+                    await bulkUpsertPage(this.storage, this.storage.interest, toSave, {
+                        keyField: 'subject',
+                        getKey: entry => entry.subject,
+                        buildRow: (existing, entry) => {
+                            const {row, replacedId} = this.buildInterestRow(
+                                existing, entry.interest, this.jobId, type, {fromWeb}
+                            );
+                            return {row, deleteKey: replacedId};
+                        },
+                    });
+                }
+            } else {
+                const subjects = items.map(interest => numericId(interest?.subject?.id, '条目'));
+                const execute = async () => {
+                    const existingMap = await fetchRowsByKey(this.storage.interest, subjects, 'subject');
+                    const pageIds = new Map();
+                    const pageSubjects = new Map();
+                    const deleteKeys = [];
+                    const putRows = [];
+                    for (let i = 0; i < items.length; i++) {
+                        const interest = items[i];
+                        const subject = subjects[i];
+                        const existing = existingMap.get(subject);
+                        const id = resolveId(existing, interest);
+                        interest.id = id;
+                        const action = validateAndClassify(interest, id, subject, pageIds, pageSubjects);
+                        if (action === 'preloaded') {
+                            preloadedCount++;
+                            continue;
+                        }
+                        if (action !== 'save') continue;
+                        const {row, replacedId} = this.buildInterestRow(
+                            existing, interest, this.jobId, type, {fromWeb}
+                        );
+                        existingMap.set(subject, row);
+                        if (replacedId !== null) deleteKeys.push(replacedId);
+                        putRows.push(row);
+                        toSave.push({interest, id, subject});
                     }
-                    if (previous.interest.subject) {
-                        interest.subject = {...previous.interest.subject, ...interest.subject,
-                            rating: previous.interest.subject.rating,
-                            null_rating_reason: previous.interest.subject.null_rating_reason || interest.subject.null_rating_reason};
+                    if (deleteKeys.length > 0) {
+                        if (typeof this.storage.interest.bulkDelete === 'function') {
+                            await this.storage.interest.bulkDelete(deleteKeys);
+                        } else {
+                            for (const key of deleteKeys) await this.storage.interest.delete(key);
+                        }
                     }
+                    if (putRows.length > 0) {
+                        if (typeof this.storage.interest.bulkPut === 'function') {
+                            await this.storage.interest.bulkPut(putRows);
+                        } else {
+                            for (const row of putRows) await this.storage.interest.put(row);
+                        }
+                    }
+                };
+                if (typeof this.storage?.transaction === 'function') {
+                    await this.storage.transaction('rw', this.storage.interest, execute);
+                } else {
+                    await execute();
                 }
             }
-            await this.processInterest(interest, this.jobId, type);
-            savedIds.set(id, subject);
-            savedSubjects.set(subject, id);
-            ids.add(id);
-            return true;
+
+            for (const {id, subject} of toSave) {
+                savedIds.set(id, subject);
+                savedSubjects.set(subject, id);
+                ids.add(id);
+                this.step();
+            }
+            return {newItems: toSave.length, preloadedCount};
         };
         const read = async (start, count) => {
             const url = baseURL.replace('{start}', start).replace('{count}', count);
@@ -490,13 +608,7 @@ export default class Interest extends Task {
                 error.resetCheckpoint = true;
                 throw error;
             }
-            let newItems = 0;
-            let preloadedCount = 0;
-            for (const interest of json.interests) {
-                const saved = await save(interest);
-                if (saved === true) newItems++;
-                else if (saved === 'preloaded') preloadedCount++;
-            }
+            const {newItems, preloadedCount} = await saveBatch(json.interests, false);
             return {status: 200, pageSize, itemCount: json.interests.length, newItems, preloadedCount};
         };
         const recover500 = async start => {
@@ -573,7 +685,7 @@ export default class Interest extends Task {
                     phase: 'web', total, nextPage: startPage, webSeen: seenIds || [], webFallbackRequired: true,
                 }, true);
             }
-            webVerified = await this.crawlWeb(type, status, total, save, {
+            webVerified = await this.crawlWeb(type, status, total, saveBatch, {
                 startPage, seenIds, resumed: Boolean(partial),
                 onPage: onPartial ? ({page, seen}) => onPartial({
                     phase: 'web', total, nextPage: page + 1, webSeen: seen, webFallbackRequired: true,
@@ -584,7 +696,7 @@ export default class Interest extends Task {
             await recordDiagnostic(this.diagnosticRunId, 'interest.fallback', {
                 subjectType: type, interestStatus: status, count: ids.size, total,
             });
-            webVerified = await this.crawlPodcastDoneWeb(total, save);
+            webVerified = await this.crawlPodcastDoneWeb(total, saveBatch);
         }
         const unavailable = total - ids.size;
         if (unavailable < 0) {
