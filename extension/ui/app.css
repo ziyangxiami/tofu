@@ -24,6 +24,14 @@ body {
 a {
     color:var(--green);
 }
+:is(.content, .help, .card-content, p, li, label) a:not(.button, .tag, .navbar-item, .pagination-link, .pagination-previous, .pagination-next):not(.tabs a):not(:has(> :is(.icon, i, svg, img):only-child)) {
+    text-decoration:underline;
+    text-underline-offset:2px;
+    text-decoration-skip-ink:auto;
+}
+:is(.content, .help, .card-content, p, li, label) a:not(.button, .tag, .navbar-item, .pagination-link, .pagination-previous, .pagination-next):not(.tabs a):not(:has(> :is(.icon, i, svg, img):only-child)):is(:hover, :focus-visible) {
+    text-decoration-thickness:2px;
+}
 button,a,input,select {
     touch-action:manipulation;
 }
