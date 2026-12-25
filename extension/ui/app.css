@@ -31,6 +31,30 @@ button,a,input,select {
     outline:3px solid #559c78!important;
     outline-offset:3px;
 }
+.skip-link {
+    position:fixed;
+    top:12px;
+    left:12px;
+    z-index:1100;
+    padding:10px 16px;
+    border-radius:9px;
+    background:var(--green);
+    color:#fff;
+    font-weight:600;
+    text-decoration:none;
+    box-shadow:0 6px 20px rgba(23,45,34,.22);
+    transform:translateY(-200%);
+    transition:transform .15s ease;
+}
+.skip-link:hover,
+.skip-link:focus,
+.skip-link:focus-visible {
+    color:#fff;
+    transform:translateY(0);
+}
+#main-content:focus {
+    outline:none!important;
+}
 button {
     cursor:pointer;
 }
@@ -628,8 +652,11 @@ input[type=checkbox] {
     width:36px;
     height:36px;
 }
-.popup-brand strong {
+.popup-brand h1 {
+    margin:0;
     font-size:1.3rem;
+    font-weight:700;
+    line-height:inherit;
 }
 .popup-brand small {
     display:block;

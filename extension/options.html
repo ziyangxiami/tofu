@@ -74,7 +74,8 @@
 </head>
 
 <body class="settings-page">
-    <nav class="navbar">
+    <a class="skip-link" href="#main-content">跳至主要内容</a>
+    <nav class="navbar" aria-label="主导航">
         <div class="container">
             <div class="navbar-brand">
                 <a class="navbar-item" href="backup.html" aria-label="豆伴备份首页">
@@ -104,7 +105,8 @@
     </nav>
     <script src="./ui/navbar.js"></script>
 
-    <section class="section">
+    <main id="main-content" tabindex="-1">
+        <section class="section">
         <header class="container page-heading"><div><p class="eyebrow">WORKSPACE</p><h1>让每次备份，都有条不紊。</h1><p class="description">查看任务进度、管理账号，调整适合自己的备份节奏。</p></div><div class="heading-aside"><a class="button is-link" href="backup.html#new-task">＋ 新建备份</a></div></header>
         <div class="container">
             <div class="tabs is-centered is-boxed">
@@ -334,7 +336,8 @@
                 <p>使用前请仔细阅读我们的 <a href="https://blog.doufen.org/privacy-policy/" target="_blank" rel="noopener noreferrer">隐私权政策</a>。</p>
             </div>
         </div>
-    </section>
+        </section>
+    </main>
     <script type="module" src="options.js"></script>
 </body>
 
