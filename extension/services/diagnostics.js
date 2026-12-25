@@ -6,6 +6,7 @@ const EVENTS = new Set([
     'job.started', 'job.finished', 'task.started', 'task.finished', 'task.skipped',
     'annotation.api', 'annotation.fallback', 'annotation.page',
     'doulist.api', 'doulist.missing_tags', 'doulist.invalid_id', 'doulist.id_recovered', 'doulist.invalid_item_id',
+    'note.api',
     'photo.invalid_id', 'photo.id_recovered', 'doumail.pagination',
     'status.api', 'status.fallback', 'status.fallback_failed', 'status.verified',
     'interest.segment', 'interest.fallback', 'interest.fallback_failed', 'interest.verified',
