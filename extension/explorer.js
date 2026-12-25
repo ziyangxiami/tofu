@@ -7,7 +7,7 @@ import ServiceProxy from "./services/ServiceProxy.js";
 import UI from './ui/interactions.js';
 import Content from './ui/safe-content.js';
 import Notification from './ui/notification.js';
-import Exporter, {formatRating} from './exporter.js';
+import Exporter, {formatRating, compareInterestRows} from './exporter.js';
 
 
 const PAGE_SIZE = 50;
@@ -488,9 +488,9 @@ class Interest extends SegmentsPanel {
             return 0;
         }
         let currentVersion = versionInfo.version;
+        let start = this.pageSize * (this.page - 1);
         let collection;
         if (this.type === 'podcast' && this.status === 'mark') {
-            let start = this.pageSize * (this.page - 1);
             let maxKey = () => Array.isArray(Dexie.maxKey) ? [[]] : Dexie.maxKey;
             let range = () => storage.local.interest
                 .where('[podcastSub+podcastSortTime+id]')
@@ -504,18 +504,22 @@ class Interest extends SegmentsPanel {
                 total = await range().count();
             }
         } else {
-            collection = await storage.local.interest
-                //.where({ version: currentVersion, type: this.type, status: this.status })
-                .where({ type: this.type, status: this.status })
-                .offset(this.pageSize * (this.page - 1)).limit(this.pageSize)
-                .reverse()
-                .toArray();
-            if (!total) {
-                total = await storage.local.interest
-                    //.where({ version: currentVersion, type: this.type, status: this.status })
+            let cacheKey = `${currentVersion}:${versionInfo.updated || ''}:${this.type}:${this.status}`;
+            let rows;
+            if (this._sortedCacheKey === cacheKey && Array.isArray(this._sortedRows)) {
+                rows = this._sortedRows;
+            } else {
+                rows = await storage.local.interest
                     .where({ type: this.type, status: this.status })
-                    .count();
+                    .toArray();
+                rows.sort((a, b) => compareInterestRows(a, b, {useSubscribeTime: false}));
+                this._sortedCacheKey = cacheKey;
+                this._sortedRows = rows;
             }
+            if (!total) {
+                total = rows.length;
+            }
+            collection = rows.slice(start, start + this.pageSize);
         }
         storage.local.close();
         for (let {interest, version} of collection) {

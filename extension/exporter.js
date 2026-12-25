@@ -6,6 +6,19 @@ export function formatRating(subject) {
     return Number.isFinite(rating) ? rating.toFixed(1) : (subject?.null_rating_reason || '');
 }
 
+export function compareInterestRows(a, b, {useSubscribeTime = false} = {}) {
+    const tA = String(useSubscribeTime
+        ? (a?.interest?.subscribe_time || a?.interest?.create_time || '')
+        : (a?.interest?.create_time || ''));
+    const tB = String(useSubscribeTime
+        ? (b?.interest?.subscribe_time || b?.interest?.create_time || '')
+        : (b?.interest?.create_time || ''));
+    if (tA !== tB) return tB < tA ? -1 : 1;
+    const idA = Number(a?.id);
+    const idB = Number(b?.id);
+    return (Number.isFinite(idB) ? idB : 0) - (Number.isFinite(idA) ? idA : 0);
+}
+
 async function collectRows(collection) {
     if (typeof collection?.toArray === 'function') return await collection.toArray();
     const rows = [];
@@ -86,25 +99,19 @@ export default class Exporter {
                         is_private ? "private" : "public"
                     ]);
                 };
-                if (type === 'podcast' && status === 'mark') {
+                let useSubscribeTime = type === 'podcast' && status === 'mark';
+                let rows;
+                if (useSubscribeTime) {
                     let [marked, listened] = await Promise.all([
                         collectRows(storage.local.interest.where({ type: 'podcast', status: 'mark' })),
                         collectRows(storage.local.interest.where({ type: 'podcast', status: 'done' })),
                     ]);
-                    let subscribedRows = [...marked, ...listened.filter(row => row?.interest?.subscribed)];
-                    subscribedRows.sort((a, b) => {
-                        let tA = String(a.interest?.subscribe_time || a.interest?.create_time || '');
-                        let tB = String(b.interest?.subscribe_time || b.interest?.create_time || '');
-                        let cmp = tB.localeCompare(tA);
-                        return cmp !== 0 ? cmp : (Number(b.id) - Number(a.id));
-                    });
-                    subscribedRows.forEach(appendRow);
+                    rows = [...marked, ...listened.filter(row => row?.interest?.subscribed)];
                 } else {
-                    let collection = storage.local.interest
-                        .where({ type: type, status: status })
-                        .reverse();
-                    await collection.each(appendRow);
+                    rows = await collectRows(storage.local.interest.where({ type: type, status: status }));
                 }
+                rows.sort((a, b) => compareInterestRows(a, b, {useSubscribeTime}));
+                rows.forEach(appendRow);
                 let worksheet = XLSX.utils.aoa_to_sheet(data);
                 XLSX.utils.book_append_sheet(this.workbook, worksheet, sheetName);
             }
