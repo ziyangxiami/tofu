@@ -27,9 +27,13 @@ a {
 button,a,input,select {
     touch-action:manipulation;
 }
-:focus-visible {
+:focus-visible,
+.file-input:focus-visible+.file-cta {
     outline:3px solid #559c78!important;
     outline-offset:3px;
+}
+.file-label {
+    overflow:visible;
 }
 .skip-link {
     position:fixed;
@@ -886,6 +890,11 @@ input[type=checkbox] {
 .task-error {
     margin-top:7px;
     white-space:pre-wrap;
+}
+.task-warning {
+    margin-top:7px;
+    white-space:pre-wrap;
+    color:#8a5a00;
 }
 .interest .subject-url,.review .subject-url {
     display:block;
