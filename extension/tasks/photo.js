@@ -1,7 +1,7 @@
 'use strict';
 import Task from '../services/Task.js';
 import TaskError from '../services/TaskError.js';
-import {numericId, validatePage, htmlPageCount, pageStep, assertNotChallengePage} from './_validation.js';
+import {numericId, validatePage, htmlPageCount, pageStep, assertNotChallengePage, validateHttpsUrl} from './_validation.js';
 import {recordDiagnostic} from '../services/diagnostics.js';
 
 
@@ -75,8 +75,12 @@ export default class Photo extends Task {
     }
 
     async fetchPhotoDetail(url) {
+        let parsedUrl = validateHttpsUrl(url, {
+            allowedHosts: ['www.douban.com', 'douban.com'],
+            label: '照片详情地址',
+        });
         let fetch = await this.fetch
-        let response = await fetch(url);
+        let response = await fetch(parsedUrl.href);
         if (response.status != 200) {
             if (response.status < 500) {
                 return false;
@@ -159,13 +163,15 @@ export default class Photo extends Task {
                 const ALBUM_PAGE_SIZE = 18;
                 let albumTotalPage = 1;
                 let albumPageBase = `https://www.douban.com/photos/album/${albumId}/`;
-                try {
-                    let parsed = new URL(album.url);
-                    if (['https:', 'http:'].includes(parsed.protocol) && ['www.douban.com', 'douban.com'].includes(parsed.hostname)) {
-                        parsed.protocol = 'https:';
-                        albumPageBase = parsed.toString();
-                    }
-                } catch (_) {}
+                if (album.url) {
+                    try {
+                        let parsed = validateHttpsUrl(album.url, {
+                            allowedHosts: ['www.douban.com', 'douban.com'],
+                            label: '相册页面地址',
+                        });
+                        albumPageBase = parsed.href;
+                    } catch (_) {}
+                }
                 for (let i = 0; i < albumTotalPage; i ++) {
                     let fetch = await this.fetch
                     let pageURL = new URL(albumPageBase);
@@ -182,10 +188,21 @@ export default class Photo extends Task {
                         throw new TaskError('相册分页未返回照片，已保留旧备份');
                     }
                     for (let photoAnchor of photos) {
-                        let photoHref = photoAnchor.getAttribute('href') || '';
-                        let match = photoHref.match(/https:\/\/www\.douban\.com\/photos\/photo\/(\d+)\//);
+                        let rawPhotoHref = (photoAnchor.getAttribute('href') || '').trim();
+                        let photoUrl;
+                        try {
+                            photoUrl = validateHttpsUrl(rawPhotoHref, {
+                                baseUrl: pageURL.toString(),
+                                allowedHosts: ['www.douban.com'],
+                                label: '照片详情地址',
+                            });
+                        } catch (_) {
+                            continue;
+                        }
+                        let match = photoUrl.pathname.match(/^\/photos\/photo\/(\d+)\/?$/);
                         if (!match) continue;
                         let photoId = parseInt(match[1]);
+                        let photoHref = photoUrl.href;
                         let photoImg = photoAnchor.querySelector('img');
                         let photoSrc = photoImg ? (photoImg.getAttribute('src') || '') : '';
                         let photoDescription = photoAnchor.getAttribute('title') || '';

@@ -1,7 +1,7 @@
 'use strict';
 import Task from '../services/Task.js';
 import TaskError from '../services/TaskError.js';
-import {numericId, totalCount, htmlPageCount, assertNotChallengePage} from './_validation.js';
+import {numericId, totalCount, htmlPageCount, assertNotChallengePage, DOUBAN_ALLOWED_HOSTS, validateHttpsUrl} from './_validation.js';
 import {recordDiagnostic} from '../services/diagnostics.js';
 
 
@@ -318,7 +318,11 @@ export default class Interest extends Task {
             }
             const nextLink = html.querySelector('.paginator .next a');
             const nextHref = nextLink ? (nextLink.getAttribute?.('href') || '').trim() : '';
-            nextURL = nextHref ? new URL(nextHref, nextURL).toString() : null;
+            nextURL = nextHref ? validateHttpsUrl(nextHref, {
+                baseUrl: nextURL,
+                allowedHosts: DOUBAN_ALLOWED_HOSTS,
+                label: '播客分页地址',
+            }).href : null;
         }
         return expectedTotal === 0 || seenSubjects.size > 0;
     }
@@ -417,7 +421,11 @@ export default class Interest extends Task {
             }
             const nextLink = html.querySelector('.paginator .next a');
             const nextHref = nextLink ? (nextLink.getAttribute?.('href') || '').trim() : '';
-            nextURL = nextHref ? new URL(nextHref, nextURL).toString() : null;
+            nextURL = nextHref ? validateHttpsUrl(nextHref, {
+                baseUrl: nextURL,
+                allowedHosts: DOUBAN_ALLOWED_HOSTS,
+                label: '播客订阅分页地址',
+            }).href : null;
         }
         await recordDiagnostic(this.diagnosticRunId, 'interest.segment', {
             subjectType: 'podcast', interestStatus: 'mark', count: ids.size, total: seenSubjects.size, pages,

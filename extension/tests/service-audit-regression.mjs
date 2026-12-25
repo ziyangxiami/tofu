@@ -50,6 +50,10 @@ class FakeJob {
 const queueModule = new vm.SourceTextModule(source('services/AsyncBlockingQueue.js'), {context});
 const eventModule = new vm.SourceTextModule(source('services/StateChangeEvent.js'), {context});
 const loggerModule = new vm.SourceTextModule(source('services/Logger.js'), {context});
+const realTaskError = new vm.SourceTextModule(source('services/TaskError.js'), {context});
+const realValidation = new vm.SourceTextModule(source('tasks/_validation.js'), {context});
+await realTaskError.link(() => {}); await realTaskError.evaluate();
+await realValidation.link(() => realTaskError); await realValidation.evaluate();
 const defaults = synthetic({default: FakeTask});
 const settings = synthetic({default: {load: async () => ({}), apply() {}}, SERVICE_SETTINGS: {}});
 const job = synthetic({default: FakeJob});
@@ -63,6 +67,7 @@ await module.link(specifier => ({
     './services/Logger.js': loggerModule,
     './services/diagnostics.js': diagnostics,
     './tasks/migrate/MigrationTask.js': migrationHelpers,
+    './tasks/_validation.js': realValidation,
 })[specifier] || defaults);
 await module.evaluate();
 const Service = module.namespace.default;
@@ -130,7 +135,7 @@ const networkService = {
 const originalWait = Service.waitWithKeepAlive;
 Service.waitWithKeepAlive = async delay => { waits.push(delay); };
 context.fetch = async () => { if (++attempts === 1) throw new Error('offline'); return {status: 200}; };
-const network = Service.getFetchURL(networkService)('https://example.test/data?ck=test-sensitive-cookie',
+const network = Service.getFetchURL(networkService)('https://www.douban.com/data?ck=test-sensitive-cookie',
     {headers: {'X-Private': 'test-sensitive-header'}, body: 'test-sensitive-body'}, false, 1);
 await tick();
 assert.equal(attempts, 1);
@@ -147,8 +152,8 @@ assert(!JSON.stringify(logs).includes('test-sensitive-'), 'request secrets must 
 // including when its method is supplied by a Request instead of init.
 const writeService = {...networkService, requestInterval: 0, continue: () => Promise.resolve()};
 for (const [resource, init] of [
-    ['https://example.test/write', {method: 'POST', body: 'payload'}],
-    [new Request('https://example.test/write', {method: 'POST', body: 'payload'}), {}],
+    ['https://www.douban.com/write', {method: 'POST', body: 'payload'}],
+    [new Request('https://www.douban.com/write', {method: 'POST', body: 'payload'}), {}],
 ]) {
     let writeAttempts = 0;
     context.fetch = async () => { writeAttempts++; throw new Error('response lost after dispatch'); };
@@ -259,10 +264,6 @@ assert.equal(service1.displayJob.cancelled, true);
 assert.deepEqual(JSON.parse(JSON.stringify(service1.displayJob.activeTaskTypes || [])), []);
 
 // Real Service.startup() loop verification for cancel (no ghost execution) and retry (including Files re-run).
-const realValidation = new vm.SourceTextModule(source('tasks/_validation.js'), {context});
-const realTaskError = new vm.SourceTextModule(source('services/TaskError.js'), {context});
-await realTaskError.link(() => {}); await realTaskError.evaluate();
-await realValidation.link(() => realTaskError); await realValidation.evaluate();
 const realStorage = synthetic({default: class Storage {
     constructor() {
         this.global = {open: async () => {}, close() {}, account: {get: async () => null, put: async () => {}}, job: {add: async () => 1}};
@@ -325,6 +326,7 @@ await svcMod.link(specifier => ({
     './services/diagnostics.js': diagnostics,
     './storage.js': realStorage,
     './tasks/migrate/MigrationTask.js': migrationHelpers,
+    './tasks/_validation.js': realValidation,
 })[specifier] || defaults);
 await svcMod.evaluate();
 const LoopService = svcMod.namespace.default;
@@ -345,7 +347,7 @@ pausableJob.addTask({
         oldPrePause++;
         releasePause();
         context.fetch = async () => ({status: 200});
-        await this.fetch('https://example.test/paused', {}, true, 0);
+        await this.fetch('https://www.douban.com/paused', {}, true, 0);
         oldPostCancel++;
     },
     toJSON() { return {name: 'Pausable', taskType: 'Note'}; },
@@ -438,46 +440,58 @@ assert.equal(filesCalls, 1, 'retry must re-run Files after upstream Photo task')
     assert.equal(pacedSvc._currentJob._pacing.adaptive, true);
 }
 
-// Service.getFetchURL enforces HTTPS: upgrades http:// Douban URLs, rejects non-Douban http:// and non-HTTPS schemes.
+// Service.getFetchURL enforces HTTPS + host allowlist and scopes credentials strictly to Douban origins.
 {
-    const outboundRequests = [];
+    const allowlistLogs = [];
     const httpsSvc = {
         requestInterval: 0,
         adaptivePacing: false,
-        logger: {debug() {}, error() {}},
+        logger: {debug: (...args) => allowlistLogs.push(args), error: (...args) => allowlistLogs.push(args)},
         dispatchEvent() {},
         continue: async () => {},
     };
+    const fetchCalls = [];
     context.fetch = async (resource, init = {}) => {
         const url = typeof resource === 'string' ? resource : resource.url;
-        outboundRequests.push({url, credentials: init.credentials});
+        fetchCalls.push({url, credentials: init.credentials});
         return {status: 200, text: async () => '', json: async () => ({})};
     };
     const safeFetch = Service.getFetchURL(httpsSvc);
 
-    await safeFetch('http://www.douban.com/photos/album/12345/?m_start=0', {}, true, 0);
-    await safeFetch('http://img1.doubanio.com/view/photo/l/public/p1.jpg', {}, true, 0);
-    await safeFetch(new Request('http://m.douban.com/rexxar/api/v2/user/1'), {}, true, 0);
-    assert.deepEqual(outboundRequests.map(r => r.url), [
-        'https://www.douban.com/photos/album/12345/?m_start=0',
-        'https://img1.doubanio.com/view/photo/l/public/p1.jpg',
-        'https://m.douban.com/rexxar/api/v2/user/1',
-    ]);
-    assert.equal(outboundRequests.filter(r => r.url.startsWith('http://') && r.credentials === 'include').length, 0);
-
-    const beforeReject = outboundRequests.length;
-    for (const badUrl of [
-        'http://example.test/data',
-        'http://evil-douban.com/photos/album/1/',
-        'http://douban.com.evil.com/photos/album/1/',
+    for (const blocked of [
+        'http://www.douban.com/photos/album/101/?ck=secret-leak-token',
+        'https://example.invalid/note/304/?ck=secret-leak-token',
+        'https://douban.com.evil.invalid/note/1/',
+        'https://evil-douban.com/photos/album/1/',
+        'https://evil.api.cloudinary.com/v1_1/demo/image/upload',
+        'https://user:pass@www.douban.com/note/1/',
+        'https://www.douban.com:8443/note/1/',
         'ftp://www.douban.com/file',
         'javascript:alert(1)',
+        'file:///etc/passwd',
+        new Request('http://www.douban.com/photos/album/101/'),
     ]) {
-        await assert.rejects(() => safeFetch(badUrl, {}, true, 2), /HTTPS/);
+        await assert.rejects(() => safeFetch(blocked, {}, true, 2), err => err.name === 'TaskError');
     }
-    assert.equal(outboundRequests.length, beforeReject, 'rejected non-HTTPS requests must never invoke fetch');
+    assert.equal(fetchCalls.length, 0, 'blocked URLs must never reach fetch');
+    assert(!JSON.stringify(allowlistLogs).includes('secret-leak-token'), 'rejected URLs must not leak into service logs');
 
-    // Photo.run with Service.getFetchURL on an http:// album URL never issues a plaintext credentialed request.
+    await safeFetch('https://douban.com/people/alice/', {}, true, 0);
+    await safeFetch('https://www.douban.com/note/10/', {}, true, 0);
+    await safeFetch('https://m.douban.com/rexxar/api/v2/user/1/notes', {}, true, 0);
+    await safeFetch('https://img1.doubanio.com/view/photo/l/public/p1.jpg', {credentials: 'include'}, true, 0);
+    await safeFetch('https://doubanio.com/view/photo/l/public/p2.jpg', {}, true, 0);
+    await safeFetch('https://api.cloudinary.com/v1_1/demo/image/upload', {method: 'POST', credentials: 'include'}, true, 0);
+    assert.deepEqual(fetchCalls, [
+        {url: 'https://douban.com/people/alice/', credentials: 'include'},
+        {url: 'https://www.douban.com/note/10/', credentials: 'include'},
+        {url: 'https://m.douban.com/rexxar/api/v2/user/1/notes', credentials: 'include'},
+        {url: 'https://img1.doubanio.com/view/photo/l/public/p1.jpg', credentials: 'omit'},
+        {url: 'https://doubanio.com/view/photo/l/public/p2.jpg', credentials: 'omit'},
+        {url: 'https://api.cloudinary.com/v1_1/demo/image/upload', credentials: 'omit'},
+    ]);
+
+    // Photo.run with Service.getFetchURL on an http:// album URL falls back to canonical HTTPS and never issues http://.
     const photoMod = new vm.SourceTextModule(source('tasks/photo.js'), {context});
     await photoMod.link(s => ({
         '../services/Task.js': realTaskMod,
@@ -522,46 +536,12 @@ assert.equal(filesCalls, 1, 'retry must re-run Files after upstream Photo task')
         fetch: Service.getFetchURL(httpsSvc),
     });
     await photoTask.run();
-    const plaintextCredReqs = photoOutbound.filter(r => r.url.startsWith('http://') && r.credentials === 'include');
-    assert.equal(plaintextCredReqs.length, 0, 'Photo.run must never send credentialed http:// requests');
+    const plaintextReqs = photoOutbound.filter(r => r.url.startsWith('http://'));
+    assert.equal(plaintextReqs.length, 0, 'Photo.run must never send http:// requests');
     assert(
         photoOutbound.some(r => r.url === 'https://www.douban.com/photos/album/12345/?m_start=0' && r.credentials === 'include'),
-        'Photo.run must upgrade http:// Douban album URLs to https://'
+        'Photo.run must fall back to canonical https:// album URL'
     );
-
-    // Photo.run itself normalizes album.url to https: even when called with a raw fetch mock.
-    const rawPhotoUrls = [];
-    const directPhotoTask = new Photo();
-    Object.assign(directPhotoTask, {
-        jobId: 2,
-        targetUser: {id: 1, photo_albums_count: 1},
-        session: {cookies: {ck: 'test'}},
-        storage: {album: emptyTable(), photo: emptyTable(), table: () => emptyTable()},
-        logger: {debug() {}, warning() {}, error() {}},
-        parseHTML: () => ({querySelectorAll: () => [], querySelector: () => null}),
-        step() {},
-        fetch: async url => {
-            rawPhotoUrls.push(url);
-            if (url.includes('/photo_albums?')) {
-                return {
-                    status: 200,
-                    json: async () => ({
-                        total: 1,
-                        photo_albums: [{
-                            id: '12345',
-                            title: 'Legacy Album',
-                            url: 'http://www.douban.com/photos/album/12345/',
-                            privacy: 'public',
-                            photos_count: 0,
-                        }],
-                    }),
-                };
-            }
-            return {status: 200, url, text: async () => '<div class="photolst"></div>'};
-        },
-    });
-    await directPhotoTask.run();
-    assert(rawPhotoUrls.every(url => url.startsWith('https://')), 'Photo.run must normalize albumPageBase to https://');
 }
 
 console.log('Service retry, cancel, credential stripping and Job roundtrip passed.');
