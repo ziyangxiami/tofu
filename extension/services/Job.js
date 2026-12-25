@@ -365,6 +365,7 @@ export default class Job extends EventTarget {
             if (snapshot?.published) {
                 task.completion = snapshot.result?.completion ?? task.completion;
                 task.total = snapshot.result?.total ?? task.total;
+                task.warning = snapshot.result?.warning ?? task.warning ?? null;
                 task.checkpoint = null;
             } else {
                 if (snapshot) {
@@ -384,7 +385,12 @@ export default class Job extends EventTarget {
             const outcome = snapshot?.published ? snapshot.result?.outcome || 'completed' :
                 (taskType === 'Annotation' && task.completion === 0 ? 'empty' : 'completed');
             if (snapshot && !snapshot.published) {
-                const publishedAt = await snapshot.commit({outcome, completion: task.completion, total: task.total});
+                const publishedAt = await snapshot.commit({
+                    outcome,
+                    completion: task.completion,
+                    total: task.total,
+                    warning: task.warning || null,
+                });
                 if (task.onPublished) await task.onPublished(publishedAt);
             } else if (snapshot?.published && task.onPublished) {
                 await task.onPublished(snapshot.publishedAt);

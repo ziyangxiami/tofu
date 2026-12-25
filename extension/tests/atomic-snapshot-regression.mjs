@@ -354,6 +354,50 @@ await check('doulist publishes valid doulists when another doulist lacks an ID',
     assert.equal((await live.doulist.get(22))?.doulist?.title, 'good doulist');
     assert.equal((await live.table('version').get('doulist'))?.version, 106);
     assert(warnings.some(msg => msg.includes('broken doulist')));
+    assert.match(task.warning, /跳过 1 个无效豆列/);
+});
+
+await check('doulist preserves task.warning across Job serialization and snapshot receipt replay', async () => {
+    const Job = modules.get(resolve(root, 'services/Job.js')).namespace.default;
+    const Doulist = modules.get(resolve(root, 'tasks/doulist.js')).namespace.default;
+    const logger = {debug() {}, error() {}, warning() {}};
+    const service = {logger, saveState: async () => {}, continue: async () => {}, dispatchEvent() {}, requestInterval: 0};
+    const job = new Job(service);
+    job._id = 107;
+    job.checkin = async () => job._session = {userId: 101, cookies: {ck: 'test'}, userInfo: {id: 101}};
+    const task = new Doulist();
+    job.addTask(task);
+    context.fetch = async url => {
+        if (url.includes('owned_doulists')) return {status: 200, json: async () => ({total: 0, doulists: []})};
+        if (url.includes('following_doulists')) {
+            return {status: 200, json: async () => ({total: 2, doulists: [
+                {title: 'good doulist', desc: '', sharing_url: 'https://m.douban.com/doulist/23/'},
+                {title: 'broken doulist', desc: '', url: 'https://www.douban.com/other/'},
+            ]})};
+        }
+        return {status: 200, text: async () => '<html><body></body></html>'};
+    };
+    await job.run();
+    const expectedWarning = task.warning;
+    assert.match(expectedWarning, /跳过 1 个无效豆列/);
+
+    const serialized = job.toJSON();
+    assert.equal(serialized.tasks[0].warning, expectedWarning);
+    const deserialized = Job.fromJSON(serialized, service, storage);
+    assert.equal(deserialized.tasks[0].warning, expectedWarning);
+
+    // Simulate worker restart after DB commit but before saveState persisted completedTaskTypes or warning.
+    const replayed = new Job(service);
+    replayed._id = 107;
+    replayed.checkin = job.checkin;
+    const replayedTask = new Doulist();
+    replayed.addTask(replayedTask);
+    context.fetch = async () => { throw new Error('already published doulist must not refetch'); };
+    await replayed.run();
+    assert(replayed._completedTaskTypes.includes('Doulist'));
+    assert.equal(replayedTask.completion, 1);
+    assert.equal(replayedTask.total, 2);
+    assert.equal(replayedTask.warning, expectedWarning);
 });
 
 await check('account deletion removes all its private stage databases and preserves other accounts', async () => {

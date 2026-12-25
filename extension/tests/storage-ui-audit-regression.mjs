@@ -238,6 +238,49 @@ assert.equal(contents[0].classList.contains('is-hidden'), false);
 assert.equal(panel.toggle('service'), true);
 assert.equal(panel.activeTab, contents[1]);
 
+// TabPanel must mark tab wrapper <li> elements as role="presentation" so role="tablist" owns role="tab" directly.
+const tabListAttrs = new Map();
+const tabListEl = {setAttribute: (k, v) => tabListAttrs.set(k, v)};
+const richTabs = ['general', 'service'].map((name, index) => {
+    const itemAttrs = new Map();
+    const linkAttrs = new Map();
+    const link = {
+        setAttribute: (k, v) => linkAttrs.set(k, v),
+        closest: selector => selector === 'ul' ? tabListEl : null,
+        addEventListener: () => {},
+        attrs: linkAttrs,
+    };
+    const item = {
+        dataset: {tab: name},
+        classList: classList(...(index ? [] : ['is-active'])),
+        querySelector: selector => selector === 'a' ? link : null,
+        attrs: itemAttrs,
+        link,
+    };
+    if (index === 0) item.setAttribute = (k, v) => itemAttrs.set(k, v);
+    return item;
+});
+const richContents = ['general', 'service'].map(name => {
+    const attrs = new Map();
+    return {getAttribute: () => name, setAttribute: (k, v) => attrs.set(k, v), classList: classList('is-hidden'), attrs};
+});
+const richTabContext = vm.createContext({
+    EventTarget, Event, location: {hash: ''}, window: {addEventListener: () => {}},
+    $: selector => collection(selector === '.tabs' ? richTabs : richContents),
+});
+const richTabModule = new vm.SourceTextModule(source('ui/tab.js'), {context: richTabContext});
+await richTabModule.link(() => {});
+await richTabModule.evaluate();
+new richTabModule.namespace.default('.tabs', '.contents');
+assert.equal(tabListAttrs.get('role'), 'tablist');
+assert.equal(richTabs[0].attrs.get('role'), 'presentation');
+assert.equal(richTabs[0].link.attrs.get('role'), 'tab');
+assert.equal(richTabs[0].link.attrs.get('aria-selected'), 'true');
+assert.equal(richTabs[0].link.attrs.get('tabindex'), '0');
+assert.equal(richTabs[1].link.attrs.get('role'), 'tab');
+assert.equal(richTabs[1].link.attrs.get('aria-selected'), 'false');
+assert.equal(richTabs[1].link.attrs.get('tabindex'), '-1');
+
 // Ratings in imported or older backups need not already be JavaScript numbers.
 context.location = {search: '?123'};
 context.XLSX = {utils: {
@@ -245,7 +288,7 @@ context.XLSX = {utils: {
     book_append_sheet: (workbook, data, name) => workbook.push({data, name}),
 }};
 const unused = new vm.SyntheticModule(['default'], function () { this.setExport('default', {}); }, {context});
-const explorer = new vm.SourceTextModule(source('explorer.js').split('\nlet tab = TabPanel.render();')[0] + '\nexport {Exporter, formatRating, SegmentsPanel};', {context});
+const explorer = new vm.SourceTextModule(source('explorer.js').split('\nlet tab = TabPanel.render();')[0] + '\nexport {Exporter, formatRating, compareInterestRows, SegmentsPanel, Interest};', {context});
 const exporterModule = new vm.SourceTextModule(source('exporter.js'), {context});
 await exporterModule.link(() => storageModule);
 await exporterModule.evaluate();
@@ -277,4 +320,58 @@ const segmented = new SegmentTest({querySelector: selector => selector === '.seg
 await segmentClick({currentTarget: {}});
 assert.equal(segmented.page, 1);
 
-console.log('Storage/UI audit regression passed (import commit/abort, missing stores, restore version IDs, popup states, invalid hashes, rating export, category pagination).');
+// compareInterestRows must never return NaN and must preserve order when fields are missing.
+const {compareInterestRows, Interest: InterestPanel} = explorer.namespace;
+assert.equal(compareInterestRows({interest: {}}, {interest: {}}), 0);
+assert.equal(compareInterestRows({id: 'bad', interest: {}}, {id: undefined, interest: {}}), 0);
+
+// Interest.load() must sort all non-podcast rows by create_time descending with numeric id tie-breaker and paginate cleanly.
+const renderedTitles = [];
+function createCardMock() {
+    let currentTitle = '';
+    const fieldProxy = selector => ({
+        attr() { return this; },
+        text(value) { if (selector === '.title' && value !== undefined) currentTitle = value; return this; },
+    });
+    return {
+        find: selector => fieldProxy(selector),
+        addClass() { return this; },
+        appendTo() { renderedTitles.push(currentTitle); return this; },
+    };
+}
+const prevDollar = context.$;
+context.$ = target => {
+    if (typeof target === 'string' && target.includes('subject-cover')) return createCardMock();
+    return prevDollar(target);
+};
+const interestRows = [
+    {id: 500, version: 2, interest: {create_time: '2026-12-18 12:00:00', subject: {title: 'Tie Low ID'}}},
+    {id: 100, version: 2, interest: {create_time: '2026-12-20 18:00:00', subject: {title: 'Older ID Newest Time'}}},
+    {id: 'non-numeric', version: 2, interest: {subject: {title: 'Missing Time Bad ID'}}},
+    {id: 600, version: 2, interest: {create_time: '2026-12-18 12:00:00', subject: {title: 'Tie High ID'}}},
+];
+const interestPanel = new InterestPanel({querySelector: selector => selector === '.segments.tabs' ? segments : body}, 1, 2);
+interestPanel.type = 'movie';
+interestPanel.status = 'done';
+Object.defineProperty(interestPanel, 'storage', {
+    value: {
+        local: {
+            open: async () => {},
+            close: () => {},
+            table: () => ({get: async () => ({table: 'interest', version: 2})}),
+            interest: {
+                where: () => ({toArray: async () => [...interestRows]}),
+            },
+        },
+    },
+});
+const totalLoaded = await interestPanel.load();
+assert.equal(totalLoaded, 4);
+assert.deepEqual(renderedTitles, ['Older ID Newest Time', 'Tie High ID']);
+renderedTitles.length = 0;
+interestPanel.page = 2;
+await interestPanel.load(totalLoaded);
+assert.deepEqual(renderedTitles, ['Tie Low ID', 'Missing Time Bad ID']);
+context.$ = prevDollar;
+
+console.log('Storage/UI audit regression passed (import commit/abort, missing stores, restore version IDs, popup states, invalid hashes, rating export, category pagination, interest time sorting).');

@@ -6,6 +6,19 @@ export function formatRating(subject) {
     return Number.isFinite(rating) ? rating.toFixed(1) : (subject?.null_rating_reason || '');
 }
 
+export function compareInterestRows(a, b, {useSubscribeTime = false} = {}) {
+    const tA = String(useSubscribeTime
+        ? (a?.interest?.subscribe_time || a?.interest?.create_time || '')
+        : (a?.interest?.create_time || ''));
+    const tB = String(useSubscribeTime
+        ? (b?.interest?.subscribe_time || b?.interest?.create_time || '')
+        : (b?.interest?.create_time || ''));
+    if (tA !== tB) return tB < tA ? -1 : 1;
+    const idA = Number(a?.id);
+    const idB = Number(b?.id);
+    return (Number.isFinite(idB) ? idB : 0) - (Number.isFinite(idA) ? idA : 0);
+}
+
 async function collectRows(collection) {
     if (typeof collection?.toArray === 'function') return await collection.toArray();
     const rows = [];
@@ -14,6 +27,28 @@ async function collectRows(collection) {
         await iterable.each(row => { rows.push(row); });
     }
     return rows;
+}
+
+function readTables(db, tables, fn) {
+    if (typeof db?.transaction === 'function') {
+        return db.transaction('r', tables, fn);
+    }
+    return fn();
+}
+
+function groupBy(rows, getKey) {
+    const map = new Map();
+    for (let row of rows) {
+        let key = getKey(row);
+        if (key === undefined || key === null) continue;
+        let bucket = map.get(key);
+        if (!bucket) {
+            bucket = [];
+            map.set(key, bucket);
+        }
+        bucket.push(row);
+    }
+    return map;
 }
 
 
@@ -54,6 +89,11 @@ export default class Exporter {
             'podcast/done': '听过的播客',
             'podcast/mark': '订阅的播客',
         };
+        let interestBuckets = null;
+        if (typeof storage.local.interest?.toArray === 'function') {
+            let allRows = await storage.local.interest.toArray();
+            interestBuckets = groupBy(allRows, row => row ? `${row.type}/${row.status}` : null);
+        }
         for (let type of ['movie', 'music', 'book', 'game', 'drama', 'podcast']) {
             for (let status of ['done', 'doing', 'mark']) {
                 let sheetName = sheetNames[`${type}/${status}`];
@@ -86,25 +126,27 @@ export default class Exporter {
                         is_private ? "private" : "public"
                     ]);
                 };
-                if (type === 'podcast' && status === 'mark') {
-                    let [marked, listened] = await Promise.all([
-                        collectRows(storage.local.interest.where({ type: 'podcast', status: 'mark' })),
-                        collectRows(storage.local.interest.where({ type: 'podcast', status: 'done' })),
-                    ]);
-                    let subscribedRows = [...marked, ...listened.filter(row => row?.interest?.subscribed)];
-                    subscribedRows.sort((a, b) => {
-                        let tA = String(a.interest?.subscribe_time || a.interest?.create_time || '');
-                        let tB = String(b.interest?.subscribe_time || b.interest?.create_time || '');
-                        let cmp = tB.localeCompare(tA);
-                        return cmp !== 0 ? cmp : (Number(b.id) - Number(a.id));
-                    });
-                    subscribedRows.forEach(appendRow);
+                let useSubscribeTime = type === 'podcast' && status === 'mark';
+                let rows;
+                if (useSubscribeTime) {
+                    let marked, listened;
+                    if (interestBuckets) {
+                        marked = interestBuckets.get('podcast/mark') || [];
+                        listened = interestBuckets.get('podcast/done') || [];
+                    } else {
+                        [marked, listened] = await Promise.all([
+                            collectRows(storage.local.interest.where({ type: 'podcast', status: 'mark' })),
+                            collectRows(storage.local.interest.where({ type: 'podcast', status: 'done' })),
+                        ]);
+                    }
+                    rows = [...marked, ...listened.filter(row => row?.interest?.subscribed)];
+                } else if (interestBuckets) {
+                    rows = [...(interestBuckets.get(`${type}/${status}`) || [])];
                 } else {
-                    let collection = storage.local.interest
-                        .where({ type: type, status: status })
-                        .reverse();
-                    await collection.each(appendRow);
+                    rows = await collectRows(storage.local.interest.where({ type: type, status: status }));
                 }
+                rows.sort((a, b) => compareInterestRows(a, b, {useSubscribeTime}));
+                rows.forEach(appendRow);
                 let worksheet = XLSX.utils.aoa_to_sheet(data);
                 XLSX.utils.book_append_sheet(this.workbook, worksheet, sheetName);
             }
@@ -345,15 +387,23 @@ export default class Exporter {
 
     async exportPhoto(storage) {
         let data = [['相册名称', '相册链接', '相册描述', '相册创建时间', '照片描述', '照片链接']];
-        let albums = await storage.local.album.toArray();
+        let [albums, allPhotos] = await readTables(
+            storage.local,
+            [storage.local.album, storage.local.photo],
+            () => Promise.all([
+                storage.local.album.toArray(),
+                storage.local.photo.toArray(),
+            ])
+        );
+        let photosByAlbum = groupBy(allPhotos, photo => photo?.album);
         for (let {id, album} of albums) {
             if (!album) continue;
             data.push([album.title || '', album.url || '', album.description || '', album.create_time || '']);
-            let photos = storage.local.photo.where({album: id});
-            await photos.each(photo => {
+            let photos = photosByAlbum.get(id) || [];
+            for (let photo of photos) {
                 let {url, description} = photo?.photo || {};
                 data.push([null, null, null, null, description || '', url || '']);
-            });
+            }
         }
         let worksheet = XLSX.utils.aoa_to_sheet(data);
         XLSX.utils.book_append_sheet(this.workbook, worksheet, '相册');
@@ -361,20 +411,28 @@ export default class Exporter {
 
     async exportDoumail(storage) {
         let data = [['用户', '链接', '发件人', '发送时间', '正文']];
-        let contacts = await storage.local.doumailContact
-            .orderBy('rank')
-            .reverse()
-            .toArray();
+        let [contacts, allDoumails] = await readTables(
+            storage.local,
+            [storage.local.doumailContact, storage.local.doumail],
+            () => Promise.all([
+                storage.local.doumailContact
+                    .orderBy('rank')
+                    .reverse()
+                    .toArray(),
+                storage.local.doumail.toArray(),
+            ])
+        );
+        let doumailsByContact = groupBy(allDoumails, doumail => doumail?.contact);
         for (let {id, contact, url} of contacts) {
             data.push([
                 contact?.name || '未知用户',
                 url || '',
             ]);
-            let doumails = storage.local.doumail.where({contact: id});
-            await doumails.each(doumail => {
+            let doumails = doumailsByContact.get(id) || [];
+            for (let doumail of doumails) {
                 let {content, sender, datetime} = doumail || {};
                 data.push([null, null, sender?.name || '', datetime || '', content || '']);
-            });
+            }
         }
         let worksheet = XLSX.utils.aoa_to_sheet(data);
         XLSX.utils.book_append_sheet(this.workbook, worksheet, '豆邮');
@@ -382,9 +440,19 @@ export default class Exporter {
 
     async exportDoulist(storage) {
         let sheetNames = {'owned': '创建的豆列', 'following': '收藏的豆列'};
+        let [allDoulists, allItems] = await readTables(
+            storage.local,
+            [storage.local.doulist, storage.local.doulistItem],
+            () => Promise.all([
+                storage.local.doulist.toArray(),
+                storage.local.doulistItem.toArray(),
+            ])
+        );
+        let doulistsByType = groupBy(allDoulists, row => row?.type);
+        let itemsByDoulist = groupBy(allItems, row => row?.doulist);
         for (let type in sheetNames) {
             let data = [['豆列名称', '豆列链接', '豆列简介', '豆列创建时间', '豆列更新时间', '内容名称', '内容链接', '来源', '评语']];
-            let doulists = await storage.local.doulist.where({type: type}).toArray();
+            let doulists = doulistsByType.get(type) || [];
             for (let {id, doulist} of doulists) {
                 if (!doulist) continue;
                 data.push([
@@ -394,13 +462,13 @@ export default class Exporter {
                     doulist.create_time || '',
                     doulist.update_time || '',
                 ]);
-                let items = storage.local.doulistItem.where({doulist: id});
-                await items.each(itemRow => {
+                let items = itemsByDoulist.get(id) || [];
+                for (let itemRow of items) {
                     let item = itemRow?.item;
                     if (item) {
                         data.push([null, null, null, null, null, item.title || '', item.url || '', item.source || '', item.comment || '']);
                     }
-                });
+                }
             }
             let worksheet = XLSX.utils.aoa_to_sheet(data);
             XLSX.utils.book_append_sheet(this.workbook, worksheet, sheetNames[type]);
