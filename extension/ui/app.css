@@ -1,6 +1,6 @@
 :root {
     --ink:#233c35;
-    --muted:#667970;
+    --muted:#56675f;
     --green:#176a50;
     --green-soft:#e6f1e9;
     --paper:#f6f7f2;
@@ -105,6 +105,14 @@ button:disabled,[aria-disabled=true] {
 }
 .button.is-link:hover,.button.is-primary:hover {
     background:#10503c;
+}
+.tag:not(body).is-success,.tag.is-success {
+    background:var(--green);
+    color:#fff;
+}
+a.tag.is-success:hover {
+    background:#10503c;
+    color:#fff;
 }
 .button.is-light {
     background:var(--green-soft);
