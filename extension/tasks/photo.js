@@ -91,6 +91,7 @@ export default class Photo extends Task {
 
     async run() {
         let version = this.jobId;
+        this.warning = null;
         this.total = (this.targetUser && this.targetUser.photo_albums_count) || 0;
 
         let baseURL = URL_PHOTOS
@@ -292,7 +293,11 @@ export default class Photo extends Task {
         await this.storage.table('version').put({table: 'photo', version: version, updated: Date.now()});
         const skippedAlbums = invalidAlbumIds + skippedSystemAlbums;
         if (skippedAlbums > 0) {
-            this.logger?.warning?.(`部分相册缺少有效 ID（跳过 ${skippedAlbums} 个特殊或无效相册），已保存 ${savedAlbums} 个有效相册。`);
+            const summary = `部分相册缺少有效 ID（跳过 ${skippedAlbums} 个特殊或无效相册），已保存 ${savedAlbums} 个有效相册。`;
+            if (invalidAlbumIds > 0) {
+                this.warning = summary;
+            }
+            this.logger?.warning?.(summary);
             this.completion = savedAlbums;
         }
         this.total = this.completion;

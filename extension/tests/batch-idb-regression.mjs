@@ -349,7 +349,7 @@ await check('doumail: batches messages per loadmore page and contacts per list p
     await task.run();
     assert.equal(await db.doumail.count(), 60);
     assert.equal(await db.doumailContact.count(), 3);
-    assert.equal(countTx('doumail', 'readwrite'), 6, '3 contacts * 2 loadmore pages = 6 batched doumail bulkPuts');
+    assert.equal(countTx('doumail', 'readwrite'), 3, '3 contacts buffered per contact = 3 batched doumail bulkPuts');
     assert.equal(countTx('doumailContact', 'readwrite'), 1, '1 batched doumailContact bulkPut for the contact page');
     db.close();
 });
