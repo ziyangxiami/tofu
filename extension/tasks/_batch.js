@@ -75,13 +75,13 @@ export async function fetchRowsByKey(table, keys, keyField = 'id') {
  */
 export async function bulkPutPage(storage, table, rows) {
     if (!rows || rows.length === 0) return;
-    if (typeof table.bulkPut === 'function') {
-        await table.bulkPut(rows);
-        return;
-    }
     await runInTransaction(storage, 'rw', table, async () => {
-        for (const row of rows) {
-            await table.put(row);
+        if (typeof table.bulkPut === 'function') {
+            await table.bulkPut(rows);
+        } else {
+            for (const row of rows) {
+                await table.put(row);
+            }
         }
     });
 }
@@ -139,27 +139,54 @@ export async function bulkAddIgnoreExisting(storage, table, rows, {keyField = 'i
 export async function bulkUpsertPage(storage, table, items, {keyField = 'id', getKey, buildRow}) {
     if (!items || items.length === 0) return 0;
     const keys = items.map(getKey);
+    const primaryKeyField =
+        (typeof table?.schema?.primKey?.keyPath === 'string' && table.schema.primKey.keyPath)
+            ? table.schema.primKey.keyPath
+            : 'id';
     return await runInTransaction(storage, 'rw', table, async () => {
         const existingMap = await fetchRowsByKey(table, keys, keyField);
-        const deleteKeys = [];
-        const putRows = [];
+        const deleteKeySet = new Set();
+        const putByPrimaryKey = new Map();
+        const primaryKeyByLookupKey = new Map();
+        const unkeyedPutRows = [];
         for (let i = 0; i < items.length; i++) {
             const key = keys[i];
             const result = buildRow(existingMap.get(key), items[i], existingMap);
             if (!result) continue;
-            if (Object.prototype.hasOwnProperty.call(result, 'row')) {
-                if (result.deleteKey !== undefined && result.deleteKey !== null) {
-                    deleteKeys.push(result.deleteKey);
+            const hasEnvelope = Object.prototype.hasOwnProperty.call(result, 'row');
+            const deleteKey = hasEnvelope ? result.deleteKey : null;
+            const row = hasEnvelope ? result.row : result;
+
+            if (deleteKey !== undefined && deleteKey !== null) {
+                deleteKeySet.add(deleteKey);
+                putByPrimaryKey.delete(deleteKey);
+            }
+            if (row) {
+                const pk = row[primaryKeyField];
+                if (pk !== undefined && pk !== null) {
+                    if (primaryKeyByLookupKey.has(key)) {
+                        const prevPk = primaryKeyByLookupKey.get(key);
+                        if (prevPk !== pk) putByPrimaryKey.delete(prevPk);
+                    }
+                    putByPrimaryKey.set(pk, row);
+                    primaryKeyByLookupKey.set(key, pk);
+                } else {
+                    unkeyedPutRows.push(row);
                 }
-                if (result.row) {
-                    putRows.push(result.row);
-                    existingMap.set(key, result.row);
+                existingMap.set(key, row);
+                if (row[keyField] !== undefined && row[keyField] !== null && row[keyField] !== key) {
+                    existingMap.set(row[keyField], row);
                 }
-            } else {
-                putRows.push(result);
-                existingMap.set(key, result);
+            } else if (hasEnvelope) {
+                existingMap.delete(key);
+                if (primaryKeyByLookupKey.has(key)) {
+                    putByPrimaryKey.delete(primaryKeyByLookupKey.get(key));
+                    primaryKeyByLookupKey.delete(key);
+                }
             }
         }
+        const deleteKeys = [...deleteKeySet];
+        const putRows = [...putByPrimaryKey.values(), ...unkeyedPutRows];
         if (deleteKeys.length > 0) {
             if (typeof table.bulkDelete === 'function') {
                 await table.bulkDelete(deleteKeys);

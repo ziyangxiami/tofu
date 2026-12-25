@@ -73,6 +73,7 @@ async function load(path) {
 }
 
 const {default: Storage} = await load('storage.js');
+const {bulkPutPage, bulkUpsertPage} = await load('tasks/_batch.js');
 const {default: Following} = await load('tasks/following.js');
 const {default: Follower} = await load('tasks/follower.js');
 const {default: Blacklist} = await load('tasks/blacklist.js');
@@ -496,6 +497,107 @@ await check('interest podcast: done web fallback and subscriptions commit 1 rw t
     const pod3 = await db.interest.where('subject').equals(103).first();
     assert.equal(pod3.status, 'mark');
     assert.equal(pod3.interest.subscribed, true);
+    db.close();
+});
+
+// 12. bulkPutPage: aborts entire page atomically on BulkError/ConstraintError (no partial commit)
+await check('bulkPutPage: rolls back entire page atomically on BulkError/ConstraintError in Dexie 2.x', async () => {
+    const db = await openDb();
+    await db.interest.put({
+        id: 1,
+        subject: 500,
+        version: 1,
+        type: 'movie',
+        status: 'done',
+        interest: {id: 1, status: 'done', subject: {id: '500', type: 'movie'}},
+    });
+
+    resetTxLog();
+    await assert.rejects(
+        () => bulkPutPage(db, db.interest, [
+            {id: 11, subject: 501, version: 2, type: 'movie', status: 'done', interest: {id: 11}},
+            // Violates &subject unique index against existing id=1 (subject=500)
+            {id: 12, subject: 500, version: 2, type: 'movie', status: 'done', interest: {id: 12}},
+        ]),
+        error => error?.name === 'BulkError' || error?.name === 'ConstraintError'
+    );
+    assert.equal(await db.interest.get(11), undefined, 'valid row 11 must not be committed when row 12 fails');
+    assert.equal(await db.interest.get(12), undefined, 'failing row 12 must not be committed');
+    assert.equal((await db.interest.get(1))?.subject, 500, 'pre-existing row 1 must remain intact');
+    assert.equal(countTx('interest', 'readwrite'), 1, 'bulkPutPage must use a single rw transaction');
+    db.close();
+});
+
+// 13. bulkUpsertPage: intra-page duplicate keys with chained {row, deleteKey} do not re-insert deleted keys or fail &subject
+await check('bulkUpsertPage: reconciles intra-page chained primary-key replacements on note and interest', async () => {
+    const db = await openDb();
+    // Case A: note table (no secondary unique index) - 10 -> 20 then 20 -> 30 on same lookup key
+    await db.note.put({id: 10, version: 1, note: {title: 'v0'}});
+    await bulkUpsertPage(db, db.note, [
+        {lookupId: 10, nextId: 20, title: 'v1'},
+        {lookupId: 10, nextId: 30, title: 'v2'},
+    ], {
+        keyField: 'id',
+        getKey: item => item.lookupId,
+        buildRow: (existing, item) => ({
+            row: {id: item.nextId, version: 2, note: {title: item.title}},
+            deleteKey: existing?.id ?? null,
+        }),
+    });
+    assert.equal(await db.note.get(10), undefined, 'original key 10 must be deleted');
+    assert.equal(await db.note.get(20), undefined, 'intermediate deleted key 20 must NOT be re-inserted');
+    assert.equal((await db.note.get(30))?.note?.title, 'v2', 'final key 30 must be persisted');
+    assert.equal(await db.note.count(), 1);
+
+    // Case B: note table swing-back (30 -> 40 then 40 -> 30) and delete-only follow-up
+    await bulkUpsertPage(db, db.note, [
+        {lookupId: 30, nextId: 40, title: 'v3'},
+        {lookupId: 30, nextId: 30, title: 'v4'},
+    ], {
+        keyField: 'id',
+        getKey: item => item.lookupId,
+        buildRow: (existing, item) => ({
+            row: {id: item.nextId, version: 3, note: {title: item.title}},
+            deleteKey: existing?.id ?? null,
+        }),
+    });
+    assert.equal(await db.note.get(40), undefined);
+    assert.equal((await db.note.get(30))?.note?.title, 'v4');
+    assert.equal(await db.note.count(), 1);
+
+    // Case C: interest table (&subject unique index) - 10 -> 20 then 20 -> 30 for same subject
+    await db.interest.put({
+        id: 10,
+        subject: 777,
+        version: 1,
+        type: 'movie',
+        status: 'done',
+        interest: {id: 10, comment: 'v0', subject: {id: '777', type: 'movie'}},
+    });
+    await bulkUpsertPage(db, db.interest, [
+        {subject: 777, nextId: 20, comment: 'v1'},
+        {subject: 777, nextId: 30, comment: 'v2'},
+    ], {
+        keyField: 'subject',
+        getKey: item => item.subject,
+        buildRow: (existing, item) => ({
+            row: {
+                id: item.nextId,
+                subject: item.subject,
+                version: 2,
+                type: 'movie',
+                status: 'done',
+                interest: {id: item.nextId, comment: item.comment, subject: {id: String(item.subject), type: 'movie'}},
+            },
+            deleteKey: existing?.id ?? null,
+        }),
+    });
+    assert.equal(await db.interest.get(10), undefined, 'original interest id 10 must be deleted');
+    assert.equal(await db.interest.get(20), undefined, 'intermediate interest id 20 must NOT be inserted');
+    const finalInterest = await db.interest.get(30);
+    assert.equal(finalInterest?.subject, 777);
+    assert.equal(finalInterest?.interest?.comment, 'v2');
+    assert.equal(await db.interest.count(), 1);
     db.close();
 });
 
