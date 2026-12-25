@@ -27,9 +27,13 @@ a {
 button,a,input,select {
     touch-action:manipulation;
 }
-:focus-visible {
+:focus-visible,
+.file-input:focus-visible+.file-cta {
     outline:3px solid #559c78!important;
     outline-offset:3px;
+}
+.file-label {
+    overflow:visible;
 }
 button {
     cursor:pointer;
