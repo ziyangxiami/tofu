@@ -7,7 +7,21 @@ import TaskError from '../services/TaskError.js';
 
 
 const UPLOAD_URL = 'https://api.cloudinary.com/v1_1/{cloud}/image/upload';
+const CLOUD_NAME_PATTERN = /^[a-zA-Z0-9_-]+$/;
 const PAGE_SIZE = 100;
+
+
+function isAllowedImageURL(rawUrl) {
+    if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
+        return false;
+    }
+    try {
+        const url = new URL(rawUrl);
+        return url.protocol === 'https:' && /(^|\.)doubanio\.com$/.test(url.hostname);
+    } catch (_) {
+        return false;
+    }
+}
 
 
 function encodeContext(context) {
@@ -27,7 +41,7 @@ function encodeContext(context) {
 
 export default class Files extends Task {
     async addFile(url, tags, meta, path) {
-        if (!url) {
+        if (!isAllowedImageURL(url)) {
             return;
         }
         try {
@@ -172,9 +186,14 @@ export default class Files extends Task {
     async run() {
         let settings = await Settings.load(TASK_FILES_SETTINGS);
         Settings.apply(this, settings);
-        if (!this.cloudName) {
+        const cloudName = typeof this.cloudName === 'string' ? this.cloudName.trim() : '';
+        if (!cloudName) {
             throw new TaskError('请先配置 Cloudinary cloud name 后再同步图片');
         }
+        if (!CLOUD_NAME_PATTERN.test(cloudName)) {
+            throw new TaskError('Cloudinary cloud name 格式无效，仅支持字母、数字、连字符和下划线');
+        }
+        this.cloudName = cloudName;
 
         await this.extractImages();
 
@@ -210,7 +229,7 @@ export default class Files extends Task {
             }).limit(PAGE_SIZE).toArray();
 
             for (let row of rows) {
-                if (!row.url) {
+                if (!isAllowedImageURL(row.url)) {
                     await this.storage.files.update(row.id, { save: { skip: true } });
                     this.step();
                     continue;
@@ -226,6 +245,7 @@ export default class Files extends Task {
                 let response = await fetch(uploadURL, {
                     method: 'POST',
                     body: postData,
+                    credentials: 'omit',
                 }, true);
                 if (response.status >= 500) {
                     throw new TaskError('Cloudinary 接口异常');

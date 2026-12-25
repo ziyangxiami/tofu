@@ -168,12 +168,26 @@ class GeneralPanel {
             }
         };
 
+        let CloudNameInput = class extends TextInput {
+            set value(value) {
+                super.value = value;
+            }
+
+            get value() {
+                let value = super.value.trim();
+                if (value && !/^[a-zA-Z0-9_-]+$/.test(value)) {
+                    throw new Error('Cloudinary cloud name 仅支持字母、数字、连字符和下划线。');
+                }
+                return value;
+            }
+        };
+
         const CONTROL_METAS = [
             //{name: 'assistant.enable', type: BoolSwitch},
             {name: 'service.debug', type: BoolSwitch},
             {name: 'service.adaptivePacing', type: BoolSwitch},
             {name: 'service.requestInterval', type: TimeInput},
-            {name: '同步图片.cloudName', type: TextInput},
+            {name: '同步图片.cloudName', type: CloudNameInput},
         ];
 
         this.controls = {};
