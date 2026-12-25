@@ -137,7 +137,7 @@ const okUploadResponse = () => ({
 const cloudNameRef = {value: 'test-cloud'};
 const {Files, TaskError} = await createFilesHarness(cloudNameRef).loadFiles();
 
-await check('reshared_status untrusted URLs are ignored while valid doubanio.com URLs upload', async () => {
+await check('reshared_status untrusted URLs (including userinfo and non-standard ports) are ignored while legacy http/protocol-relative doubanio.com URLs normalize to https', async () => {
     cloudNameRef.value = 'test-cloud';
     const requests = [];
     const db = createStorage({
@@ -147,14 +147,23 @@ await check('reshared_status untrusted URLs are ignored while valid doubanio.com
                 sharing_url: 'https://www.douban.com/people/alice/status/1/',
                 images: [
                     {large: {url: 'https://example.invalid/marker-image.png'}},
+                    {large: {url: 'http://example.invalid/marker-http.png'}},
+                    {large: {url: '//example.invalid/marker-proto-rel.png'}},
+                    {large: {url: 'https://user:pass@img1.doubanio.com/userinfo.jpg'}},
+                    {large: {url: 'https://img1.doubanio.com:8443/port.jpg'}},
                     {large: {url: 'http://img1.doubanio.com/view/photo/l/public/p-http.jpg'}},
+                    {large: {url: '//img1.doubanio.com/view/photo/l/public/p-http.jpg'}},
                 ],
                 reshared_status: {
                     sharing_url: 'https://www.douban.com/people/bob/status/2/',
                     images: [
                         {large: {url: 'https://example.invalid/marker-image.png'}},
                         {large: {url: 'https://evil-doubanio.com/spoof.jpg'}},
+                        {large: {url: 'http://user:pass@img1.doubanio.com/userinfo-http.jpg'}},
+                        {large: {url: '//img1.doubanio.com:8443/port-proto-rel.jpg'}},
+                        {large: {url: '///img1.doubanio.com/triple-slash.jpg'}},
                         {large: {url: 'not-a-valid-url'}},
+                        {large: {url: '//img2.doubanio.com/view/photo/l/public/p-proto.jpg'}},
                         {large: {url: 'https://img1.doubanio.com/view/photo/l/public/p12345.jpg'}},
                     ],
                 },
@@ -169,25 +178,35 @@ await check('reshared_status untrusted URLs are ignored while valid doubanio.com
 
     await task.run();
 
-    assert.equal(requests.length, 1);
-    assert.equal(requests[0].url, 'https://api.cloudinary.com/v1_1/test-cloud/image/upload');
-    assert.equal(requests[0].file, 'https://img1.doubanio.com/view/photo/l/public/p12345.jpg');
-    assert.equal(requests[0].init.credentials, 'omit');
-    assert.equal(db.files.rows.size, 1);
+    const uploadedFiles = requests.map(r => r.file).sort();
+    assert.deepEqual(uploadedFiles, [
+        'https://img1.doubanio.com/view/photo/l/public/p-http.jpg',
+        'https://img1.doubanio.com/view/photo/l/public/p12345.jpg',
+        'https://img2.doubanio.com/view/photo/l/public/p-proto.jpg',
+    ]);
+    for (const req of requests) {
+        assert.equal(req.url, 'https://api.cloudinary.com/v1_1/test-cloud/image/upload');
+        assert.equal(req.init.credentials, 'omit');
+    }
+    assert.equal(db.files.rows.size, 3);
 });
 
-await check('pre-existing untrusted or malformed storage.files rows are skipped without aborting valid uploads', async () => {
+await check('pre-existing untrusted/userinfo/port storage.files rows are skipped while legacy http/protocol-relative doubanio.com rows normalize and upload', async () => {
     cloudNameRef.value = '  my-cloud_01  ';
     const requests = [];
     const db = createStorage({
         files: [
             {id: 1, url: 'https://example.invalid/marker-image.png', tags: ['广播'], meta: {}, path: '广播'},
-            {id: 2, url: 'http://img1.doubanio.com/view/photo/l/public/p-http.jpg', tags: ['广播'], meta: {}, path: '广播'},
-            {id: 3, url: 'https://doubanio.com.evil.example/p.jpg', tags: ['广播'], meta: {}, path: '广播'},
-            {id: 4, url: 'not a valid url', tags: ['广播'], meta: {}, path: '广播'},
-            {id: 5, url: '', tags: ['广播'], meta: {}, path: '广播'},
-            {id: 6, url: null, tags: ['广播'], meta: {}, path: '广播'},
-            {id: 7, url: 'https://img2.doubanio.com/view/photo/l/public/p99999.jpg', tags: ['照片'], meta: {}, path: '相册/demo'},
+            {id: 2, url: 'https://user:pass@img1.doubanio.com/userinfo.jpg', tags: ['广播'], meta: {}, path: '广播'},
+            {id: 3, url: 'https://img1.doubanio.com:8443/port.jpg', tags: ['广播'], meta: {}, path: '广播'},
+            {id: 4, url: 'http://img1.doubanio.com:8080/port-http.jpg', tags: ['广播'], meta: {}, path: '广播'},
+            {id: 5, url: 'https://doubanio.com.evil.example/p.jpg', tags: ['广播'], meta: {}, path: '广播'},
+            {id: 6, url: 'not a valid url', tags: ['广播'], meta: {}, path: '广播'},
+            {id: 7, url: '', tags: ['广播'], meta: {}, path: '广播'},
+            {id: 8, url: null, tags: ['广播'], meta: {}, path: '广播'},
+            {id: 9, url: 'http://img1.doubanio.com/view/photo/l/public/p-legacy-http.jpg', tags: ['广播'], meta: {}, path: '广播'},
+            {id: 10, url: '//img3.doubanio.com/view/photo/l/public/p-legacy-proto.jpg', tags: ['广播'], meta: {}, path: '广播'},
+            {id: 11, url: 'https://img2.doubanio.com/view/photo/l/public/p99999.jpg', tags: ['照片'], meta: {}, path: '相册/demo'},
         ],
     });
     const task = new Files();
@@ -198,15 +217,23 @@ await check('pre-existing untrusted or malformed storage.files rows are skipped 
 
     await task.run();
 
-    assert.equal(requests.length, 1);
-    assert.equal(requests[0].url, 'https://api.cloudinary.com/v1_1/my-cloud_01/image/upload');
-    assert.equal(requests[0].file, 'https://img2.doubanio.com/view/photo/l/public/p99999.jpg');
-    assert.equal(requests[0].init.credentials, 'omit');
-    for (const skippedId of [1, 2, 3, 4, 5, 6]) {
+    const uploadedFiles = requests.map(r => r.file).sort();
+    assert.deepEqual(uploadedFiles, [
+        'https://img1.doubanio.com/view/photo/l/public/p-legacy-http.jpg',
+        'https://img2.doubanio.com/view/photo/l/public/p99999.jpg',
+        'https://img3.doubanio.com/view/photo/l/public/p-legacy-proto.jpg',
+    ]);
+    for (const req of requests) {
+        assert.equal(req.url, 'https://api.cloudinary.com/v1_1/my-cloud_01/image/upload');
+        assert.equal(req.init.credentials, 'omit');
+    }
+    for (const skippedId of [1, 2, 3, 4, 5, 6, 7, 8]) {
         assert.deepEqual((await db.files.get(skippedId)).save, {skip: true});
     }
-    assert.equal((await db.files.get(7)).save.public_id, 'douban/p12345');
-    assert.equal(task.completion, 7);
+    for (const uploadedId of [9, 10, 11]) {
+        assert.equal((await db.files.get(uploadedId)).save.public_id, 'douban/p12345');
+    }
+    assert.equal(task.completion, 11);
 });
 
 await check('path-traversal and malformed cloudName values throw TaskError before any fetch', async () => {

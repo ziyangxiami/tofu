@@ -27,16 +27,34 @@ async function readAllRows(table) {
 }
 
 
-function isAllowedImageURL(rawUrl) {
-    if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
-        return false;
+function normalizeAllowedImageURL(rawUrl) {
+    if (typeof rawUrl !== 'string') {
+        return null;
     }
+    const trimmed = rawUrl.trim();
+    if (!trimmed) {
+        return null;
+    }
+    const candidate = /^\/\/[^/]/.test(trimmed) ? `https:${trimmed}` : trimmed;
+    let url;
     try {
-        const url = new URL(rawUrl);
-        return url.protocol === 'https:' && /(^|\.)doubanio\.com$/.test(url.hostname);
+        url = new URL(candidate);
     } catch (_) {
-        return false;
+        return null;
     }
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+        return null;
+    }
+    if (url.username || url.password || url.port) {
+        return null;
+    }
+    if (!/(^|\.)doubanio\.com$/i.test(url.hostname)) {
+        return null;
+    }
+    if (url.protocol === 'http:') {
+        url.protocol = 'https:';
+    }
+    return url.href;
 }
 
 
@@ -57,12 +75,13 @@ function encodeContext(context) {
 
 export default class Files extends Task {
     async addFile(url, tags, meta, path) {
-        if (!isAllowedImageURL(url)) {
+        const normalizedUrl = normalizeAllowedImageURL(url);
+        if (!normalizedUrl) {
             return;
         }
         try {
             await this.storage.files.add({
-                url: url,
+                url: normalizedUrl,
                 tags: tags,
                 meta: meta,
                 path: path,
@@ -90,10 +109,11 @@ export default class Files extends Task {
 
         const pendingFiles = new Map();
         const queueFile = (url, tags, meta, path) => {
-            if (!url || pendingFiles.has(url)) {
+            const normalizedUrl = normalizeAllowedImageURL(url);
+            if (!normalizedUrl || pendingFiles.has(normalizedUrl)) {
                 return;
             }
-            pendingFiles.set(url, { url, tags, meta, path });
+            pendingFiles.set(normalizedUrl, { url: normalizedUrl, tags, meta, path });
         };
 
         const albumById = new Map();
@@ -267,13 +287,14 @@ export default class Files extends Task {
             typeof this.storage.files.where('id')?.above === 'function';
 
         const uploadRow = async row => {
-            if (!isAllowedImageURL(row.url)) {
+            const normalizedUrl = normalizeAllowedImageURL(row.url);
+            if (!normalizedUrl) {
                 await this.storage.files.update(row.id, { save: { skip: true } });
                 this.step();
                 return;
             }
             let postData = new URLSearchParams();
-            postData.append('file', row.url);
+            postData.append('file', normalizedUrl);
             postData.append('upload_preset', 'douban');
             postData.append('tags', row.tags);
             postData.append('context', encodeContext(row.meta));
