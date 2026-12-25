@@ -83,27 +83,53 @@ export default class Annotation extends Task {
         };
     }
 
-    async saveAnnotation(annotation, subject, version) {
+    shouldFetchAnnotation(incoming, stored) {
+        if (!stored || stored.fulltext == null) return true;
+        for (const field of ['update_time', 'title', 'abstract', 'chapter', 'page']) {
+            if (incoming[field] !== undefined && incoming[field] !== stored[field]) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    async saveAnnotation(annotation, subject, version, fetchDetail = null) {
         let annotationId = parseInt(annotation.id);
         if (isNaN(annotationId)) return;
         let row = await this.storage.annotation.get(annotationId);
+        let effectiveSubject = subject;
         if (row) {
             let lastVersion = row.version;
-            row.version = version;
-            if (annotation.fulltext !== row.annotation.fulltext) {
-                !row.history && (row.history = {});
-                row.history[lastVersion] = row.annotation;
-                // The public HTML fallback contains less subject metadata than
-                // the mobile/topic API. Preserve richer metadata.
-                annotation.subject = subject?.rating ? subject : (row.annotation.subject || subject);
-                row.annotation = annotation;
+            if (this.shouldFetchAnnotation(annotation, row.annotation)) {
+                if (typeof fetchDetail === 'function') {
+                    const fetched = await fetchDetail();
+                    if (fetched?.annotation) annotation = fetched.annotation;
+                    if (fetched?.subject) effectiveSubject = fetched.subject;
+                }
+                if (annotation.fulltext !== row.annotation?.fulltext) {
+                    !row.history && (row.history = {});
+                    row.history[lastVersion] = row.annotation;
+                    // The public HTML fallback contains less subject metadata than
+                    // the mobile/topic API. Preserve richer metadata.
+                    annotation.subject = effectiveSubject?.rating ? effectiveSubject : (row.annotation.subject || effectiveSubject);
+                    row.annotation = annotation;
+                }
+            } else if (effectiveSubject?.rating && !row.annotation.subject?.rating) {
+                row.annotation.subject = effectiveSubject;
+                row.subject = parseInt(effectiveSubject.id) || row.subject;
             }
+            row.version = version;
         } else {
-            annotation.subject = subject;
+            if (typeof fetchDetail === 'function') {
+                const fetched = await fetchDetail();
+                if (fetched?.annotation) annotation = fetched.annotation;
+                if (fetched?.subject) effectiveSubject = fetched.subject;
+            }
+            annotation.subject = effectiveSubject;
             row = {
                 id: annotationId,
                 version: version,
-                subject: parseInt(subject && subject.id) || 0,
+                subject: parseInt(effectiveSubject && effectiveSubject.id) || 0,
                 annotation: annotation,
             };
         }
@@ -160,28 +186,38 @@ export default class Annotation extends Task {
                     let commentsMatch = commentsLink ? (commentsLink.textContent || commentsLink.text || '').match(/(\d+)/) : null;
                     let commentsCount = commentsMatch ? parseInt(commentsMatch[1]) : 0;
                     let title = link ? (link.textContent || link.text || '').trim() : '';
-                    let detail;
-                    let effectiveSubject = subject;
-                    if (topicMatch) {
-                        detail = await this.fetchTopicAnnotation(itemId, {title, abstract, comments_count: commentsCount});
-                        if (detail.subject) effectiveSubject = detail.subject;
-                    } else {
-                        detail = await this.fetchWebAnnotation(url, abstract);
-                    }
-                    let {subject: _detailSubject, ...detailFields} = detail;
-                    let annotation = {
+                    let baseAnnotation = {
                         id: itemId,
                         url: url,
                         title: title,
-                        chapter: title,
-                        page: '',
                         abstract: abstract,
                         comments_count: commentsCount,
-                        ...detailFields,
                     };
-                    if (topicMatch) annotation.source_type = 'topic';
+                    if (topicMatch) baseAnnotation.source_type = 'topic';
                     this.total += 1;
-                    await this.saveAnnotation(annotation, effectiveSubject, version);
+                    await this.saveAnnotation(baseAnnotation, subject, version, async () => {
+                        let detail;
+                        let effectiveSubject = subject;
+                        if (topicMatch) {
+                            detail = await this.fetchTopicAnnotation(itemId, {title, abstract, comments_count: commentsCount});
+                            if (detail.subject) effectiveSubject = detail.subject;
+                        } else {
+                            detail = await this.fetchWebAnnotation(url, abstract);
+                        }
+                        let {subject: _detailSubject, ...detailFields} = detail;
+                        let annotation = {
+                            id: itemId,
+                            url: url,
+                            title: title,
+                            chapter: title,
+                            page: '',
+                            abstract: abstract,
+                            comments_count: commentsCount,
+                            ...detailFields,
+                        };
+                        if (topicMatch) annotation.source_type = 'topic';
+                        return {annotation, subject: effectiveSubject};
+                    });
                     saved += 1;
                 }
             }
@@ -263,22 +299,32 @@ export default class Annotation extends Task {
                     let commentsMatch = commentsLink ? (commentsLink.textContent || commentsLink.text || '').match(/(\d+)/) : null;
                     let commentsCount = commentsMatch ? parseInt(commentsMatch[1]) : 0;
                     let title = link ? (link.textContent || link.text || '').trim() : '';
-                    let detail = await this.fetchTopicAnnotation(itemId, {title, abstract, comments_count: commentsCount});
-                    let effectiveSubject = detail.subject || subject;
-                    let {subject: _detailSubject, ...detailFields} = detail;
-                    let annotation = {
+                    let baseAnnotation = {
                         id: itemId,
                         url: url,
                         title: title,
-                        chapter: title,
-                        page: '',
                         abstract: abstract,
                         comments_count: commentsCount,
                         source_type: 'topic',
-                        ...detailFields,
                     };
                     this.total += 1;
-                    await this.saveAnnotation(annotation, effectiveSubject, version);
+                    await this.saveAnnotation(baseAnnotation, subject, version, async () => {
+                        let detail = await this.fetchTopicAnnotation(itemId, {title, abstract, comments_count: commentsCount});
+                        let effectiveSubject = detail.subject || subject;
+                        let {subject: _detailSubject, ...detailFields} = detail;
+                        let annotation = {
+                            id: itemId,
+                            url: url,
+                            title: title,
+                            chapter: title,
+                            page: '',
+                            abstract: abstract,
+                            comments_count: commentsCount,
+                            source_type: 'topic',
+                            ...detailFields,
+                        };
+                        return {annotation, subject: effectiveSubject};
+                    });
                 }
             }
             if (!foundNewTopic) break;
@@ -354,8 +400,10 @@ export default class Annotation extends Task {
                 for (let annotation of collection.annotations || []) {
                     let isTopic = /\/topic\/(\d+)\/?/.test(String(annotation.url || ''));
                     seenIds.add(`${isTopic ? 'topic' : 'ann'}:${annotation.id}`);
-                    annotation.fulltext = await this.fetchAnnotation(annotation.url);
-                    await this.saveAnnotation(annotation, subject, version);
+                    await this.saveAnnotation(annotation, subject, version, async () => {
+                        annotation.fulltext = await this.fetchAnnotation(annotation.url);
+                        return {annotation};
+                    });
                 }
             }
             start += step;
