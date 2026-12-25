@@ -87,6 +87,12 @@ export default class Interest extends Task {
         let lTags = Array.isArray(l.tags) ? [...l.tags].sort().toString() : (l.tags ? String(l.tags) : '');
         let rTags = Array.isArray(r.tags) ? [...r.tags].sort().toString() : (r.tags ? String(r.tags) : '');
         if (lTags !== rTags) return false;
+        let lTime = String(l.create_time || '').trim();
+        let rTime = String(r.create_time || '').trim();
+        if (lTime !== rTime) {
+            let sameDayLessPrecise = /^\d{4}-\d{2}-\d{2}$/.test(rTime) && lTime.startsWith(rTime + ' ');
+            if (!sameDayLessPrecise) return false;
+        }
         return true;
     }
 
@@ -465,6 +471,10 @@ export default class Interest extends Task {
                 if (previous?.interest) {
                     if (!interest.is_private && previous.interest.is_private) {
                         interest.is_private = previous.interest.is_private;
+                    }
+                    if (/^\d{4}-\d{2}-\d{2}$/.test(String(interest.create_time || '').trim()) &&
+                        String(previous.interest.create_time || '').trim().startsWith(String(interest.create_time).trim() + ' ')) {
+                        interest.create_time = previous.interest.create_time;
                     }
                     if (previous.interest.subject) {
                         interest.subject = {...previous.interest.subject, ...interest.subject,

@@ -5,14 +5,14 @@ const MAX_ENTRIES = 300;
 const EVENTS = new Set([
     'job.started', 'job.finished', 'task.started', 'task.finished', 'task.skipped',
     'annotation.api', 'annotation.fallback', 'annotation.page',
-    'doulist.api', 'doulist.missing_tags', 'doulist.invalid_id', 'doulist.invalid_item_id',
+    'doulist.api', 'doulist.missing_tags', 'doulist.invalid_id', 'doulist.id_recovered', 'doulist.invalid_item_id',
     'note.api',
-    'photo.invalid_id', 'photo.id_recovered', 'doumail.pagination',
+    'photo.invalid_id', 'photo.id_recovered', 'doumail.pagination', 'doumail.loadmore',
     'status.api', 'status.fallback', 'status.fallback_failed', 'status.verified',
     'interest.segment', 'interest.fallback', 'interest.fallback_failed', 'interest.verified',
 ]);
 const OUTCOMES = new Set(['completed', 'empty', 'failed']);
-const REASONS = new Set(['http_error', 'invalid_response', 'empty_response', 'rate_limited']);
+const REASONS = new Set(['http_error', 'invalid_response', 'empty_response', 'rate_limited', 'api_error']);
 const LIST_TYPES = new Set(['owned', 'following']);
 const ERROR_TYPES = new Set([
     'Error', 'TypeError', 'RangeError', 'ReferenceError', 'SyntaxError',
