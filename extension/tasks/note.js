@@ -1,6 +1,7 @@
 'use strict';
 import Task from '../services/Task.js';
 import TaskError from '../services/TaskError.js';
+import {recordDiagnostic} from '../services/diagnostics.js';
 import {numericId, validatePage, pageStep, assertNotChallengePage} from './_validation.js';
 
 
@@ -171,6 +172,77 @@ export default class Note extends Task {
         }
     }
 
+    async fetchNotesPage(url, start) {
+        const page = Math.floor(start / PAGE_SIZE) + 1;
+        const isOther = Boolean(this.isOtherUser);
+        for (let attempt = 1; attempt <= 2; attempt++) {
+            const fetch = await this.fetch;
+            const response = await fetch(url, {headers: {'X-Override-Referer': 'https://m.douban.com/mine/notes'}});
+            if (response.status != 200) {
+                await recordDiagnostic(this.diagnosticRunId, 'note.api', {
+                    task: 'Note',
+                    status: response.status,
+                    pages: page,
+                    attempt,
+                    reason: 'http_error',
+                    isOther,
+                });
+                if (this.isOtherUser && start === 0 && (response.status === 400 || response.status === 403)) {
+                    return {fallbackToWeb: true};
+                }
+                throw new TaskError('豆瓣服务器返回错误');
+            }
+            const json = await response.json();
+            if (!json) {
+                await recordDiagnostic(this.diagnosticRunId, 'note.api', {
+                    task: 'Note',
+                    status: response.status,
+                    pages: page,
+                    attempt,
+                    reason: 'invalid_response',
+                    isOther,
+                });
+                validatePage(json, 'notes', start);
+            }
+            if (json.code) {
+                const code = Number(json.code);
+                const isAuthError = code === 401 || code === 403;
+                await recordDiagnostic(this.diagnosticRunId, 'note.api', {
+                    task: 'Note',
+                    status: response.status,
+                    pages: page,
+                    attempt,
+                    reason: 'invalid_response',
+                    isOther,
+                });
+                if (!isAuthError && attempt === 1) continue;
+                validatePage(json, 'notes', start);
+            }
+            const notes = Array.isArray(json.notes) ? json.notes : null;
+            const totalText = String(json.total ?? '');
+            const total = /^\d+$/.test(totalText) ? Number(totalText) : NaN;
+            const validTotal = Number.isSafeInteger(total) && total >= 0;
+            const emptyPage = Boolean(notes) && validTotal && start < total && notes.length === 0;
+            const invalidPayload = !notes || !validTotal || (total === 0 && notes.length > 0);
+            await recordDiagnostic(this.diagnosticRunId, 'note.api', {
+                task: 'Note',
+                status: response.status,
+                pages: page,
+                attempt,
+                apiTotal: validTotal ? total : undefined,
+                count: notes ? notes.length : undefined,
+                reason: emptyPage ? 'empty_response' : (invalidPayload ? 'invalid_response' : undefined),
+                isOther,
+            });
+            if (emptyPage && attempt === 1) continue;
+            return {
+                json,
+                total: validatePage(json, 'notes', start),
+                fallbackToWeb: false,
+            };
+        }
+    }
+
     async run() {
         let version = this.jobId;
         this.total = (this.targetUser && this.targetUser.notes_count) || 0;
@@ -183,17 +255,13 @@ export default class Note extends Task {
         const seenIds = new Set();
         let fallbackToWeb = false;
         for (let start = 0; total === null || start < total;) {
-            let fetch = await this.fetch
-            let response = await fetch(baseURL.replace('{start}', start), {headers: {'X-Override-Referer': 'https://m.douban.com/mine/notes'}});
-            if (response.status != 200) {
-                if (this.isOtherUser && start === 0 && (response.status === 400 || response.status === 403)) {
-                    fallbackToWeb = true;
-                    break;
-                }
-                throw new TaskError('豆瓣服务器返回错误');
+            const page = await this.fetchNotesPage(baseURL.replace('{start}', start), start);
+            if (page.fallbackToWeb) {
+                fallbackToWeb = true;
+                break;
             }
-            let json = await response.json();
-            total = this.total = validatePage(json, 'notes', start);
+            const {json} = page;
+            total = this.total = page.total;
             const step = pageStep(json, start, PAGE_SIZE, total);
             for (let note of json.notes) {
                 const noteId = numericId(note.id, '日记');
