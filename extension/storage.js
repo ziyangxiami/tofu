@@ -49,7 +49,98 @@ const SCHEMA_LOCAL = [
     {
         board: 'id',
     },
+    {
+        note: 'id, version, [sortTime+id]',
+        interest: 'id, &subject, [type+status], [type+status+version], [podcastSub+podcastSortTime+id]',
+    },
 ];
+
+function computeNoteSortTime(note) {
+    return String(note?.create_time || '');
+}
+
+function applyNoteIndexFields(row) {
+    if (!row || typeof row !== 'object') return;
+    row.sortTime = computeNoteSortTime(row.note);
+}
+
+function isSubscribedPodcast(type, status, interest) {
+    return type === 'podcast' && (status === 'mark' || Boolean(interest?.subscribed));
+}
+
+function computePodcastSortTime(interest) {
+    return String(interest?.subscribe_time || interest?.create_time || '');
+}
+
+function applyInterestIndexFields(row) {
+    if (!row || typeof row !== 'object') return;
+    if (isSubscribedPodcast(row.type, row.status, row.interest)) {
+        row.podcastSub = 1;
+        row.podcastSortTime = computePodcastSortTime(row.interest);
+    } else {
+        delete row.podcastSub;
+        delete row.podcastSortTime;
+    }
+}
+
+function registerLocalIndexHooks(db) {
+    db.note.hook('creating', (primKey, obj) => {
+        applyNoteIndexFields(obj);
+    });
+    db.note.hook('updating', (modifications, primKey, obj) => {
+        const nextNote = Object.prototype.hasOwnProperty.call(modifications, 'note')
+            ? modifications.note
+            : obj.note;
+        const createTime = Object.prototype.hasOwnProperty.call(modifications, 'note.create_time')
+            ? modifications['note.create_time']
+            : nextNote?.create_time;
+        return { sortTime: String(createTime || '') };
+    });
+    db.interest.hook('creating', (primKey, obj) => {
+        applyInterestIndexFields(obj);
+    });
+    db.interest.hook('updating', (modifications, primKey, obj) => {
+        const nextType = Object.prototype.hasOwnProperty.call(modifications, 'type')
+            ? modifications.type
+            : obj.type;
+        const nextStatus = Object.prototype.hasOwnProperty.call(modifications, 'status')
+            ? modifications.status
+            : obj.status;
+        const baseInterest = Object.prototype.hasOwnProperty.call(modifications, 'interest')
+            ? modifications.interest
+            : obj.interest;
+        const subscribed = Object.prototype.hasOwnProperty.call(modifications, 'interest.subscribed')
+            ? modifications['interest.subscribed']
+            : baseInterest?.subscribed;
+        const subscribeTime = Object.prototype.hasOwnProperty.call(modifications, 'interest.subscribe_time')
+            ? modifications['interest.subscribe_time']
+            : baseInterest?.subscribe_time;
+        const createTime = Object.prototype.hasOwnProperty.call(modifications, 'interest.create_time')
+            ? modifications['interest.create_time']
+            : baseInterest?.create_time;
+        if (isSubscribedPodcast(nextType, nextStatus, { subscribed })) {
+            return {
+                podcastSub: 1,
+                podcastSortTime: String(subscribeTime || createTime || ''),
+            };
+        }
+        return {
+            podcastSub: undefined,
+            podcastSortTime: undefined,
+        };
+    });
+}
+
+async function backfillLocalIndexes(db) {
+    await db.transaction('rw', db.note, db.interest, async () => {
+        await db.note.toCollection().modify(row => {
+            applyNoteIndexFields(row);
+        });
+        await db.interest.toCollection().modify(row => {
+            applyInterestIndexFields(row);
+        });
+    });
+}
 
 
 /**
@@ -90,8 +181,19 @@ export default class Storage {
     getNamedLocalDb(name) {
         let db = new Dexie(name);
         for (let i = 1; i < SCHEMA_LOCAL.length; i ++) {
-            db.version(i).stores(SCHEMA_LOCAL[i]);
+            let version = db.version(i).stores(SCHEMA_LOCAL[i]);
+            if (i === 5) {
+                version.upgrade(async tx => {
+                    await tx.table('note').toCollection().modify(row => {
+                        applyNoteIndexFields(row);
+                    });
+                    await tx.table('interest').toCollection().modify(row => {
+                        applyInterestIndexFields(row);
+                    });
+                });
+            }
         }
+        registerLocalIndexHooks(db);
         return db;
     }
 
@@ -352,7 +454,10 @@ export default class Storage {
             if (!unzippedFile) throw '压缩包内未找到数据库信息';
 
             let dbMeta = JSON.parse(fflate.strFromU8(unzippedFile));
-            if (dbMeta?.global?.version != SCHEMA_GLOBAL.length || dbMeta?.local?.version != SCHEMA_LOCAL.length || !Array.isArray(dbMeta.local.files)) {
+            const localVersion = dbMeta?.local?.version;
+            if (dbMeta?.global?.version != SCHEMA_GLOBAL.length ||
+                !(localVersion >= 5 && localVersion <= SCHEMA_LOCAL.length && Number.isInteger(Number(localVersion))) ||
+                !Array.isArray(dbMeta.local.files)) {
                 throw '数据库版本不一致';
             };
 
@@ -408,6 +513,9 @@ export default class Storage {
                         await new Promise((resolve, reject) => {
                             importFromObject(localDb.backendDB(), localData, error => error ? reject(error) : resolve());
                         });
+                        if (typeof localDb.transaction === 'function' && localDb.note && localDb.interest) {
+                            await backfillLocalIndexes(localDb);
+                        }
                         const {cookies, session, _session, ...profile} = account;
                         await this.global.account.put(profile);
                         createdLocalDb = false;
