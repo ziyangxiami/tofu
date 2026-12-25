@@ -54,7 +54,10 @@ const defaults = synthetic({default: FakeTask});
 const settings = synthetic({default: {load: async () => ({}), apply() {}}, SERVICE_SETTINGS: {}});
 const job = synthetic({default: FakeJob});
 const diagnostics = synthetic({recordDiagnostic: async () => {}, newDiagnosticRunId: () => 'audit-run'});
-const migrationHelpers = synthetic({validId: value => Number(value)});
+const migrationHelpers = synthetic({
+    validId: value => Number(value),
+    countVersionRows: (table, version) => table.filter(row => row.version === version).count(),
+});
 const module = new vm.SourceTextModule(source('service.js'), {context});
 await module.link(specifier => ({
     './settings.js': settings, './services/Job.js': job,

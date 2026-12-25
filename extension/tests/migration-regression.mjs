@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {resolve, dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {createRequire} from 'node:module';
+import {webcrypto} from 'node:crypto';
 import vm from 'node:vm';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -40,13 +42,33 @@ function synthetic(name, exports) {
 }
 const tableRows = new Map();
 const versions = new Map();
-function table(name) {
-    const rows = () => tableRows.get(name) || [];
+const indexedVersionTables = new Set(['following', 'blacklist', 'note']);
+function compareKeys(a, b) {
+    if (a === b) return 0;
+    return a < b ? -1 : 1;
+}
+function collection(items) {
     return {
-        filter(predicate) {
-            const selected = rows().filter(predicate);
-            return {count: async () => selected.length,
-                offset: offset => ({limit: limit => ({toArray: async () => clone(selected.slice(offset, offset + limit))})})};
+        count: async () => items.length,
+        filter: predicate => collection(items.filter(predicate)),
+        offset: offset => collection(items.slice(offset)),
+        limit: limit => collection(items.slice(0, limit)),
+        toArray: async () => clone(items),
+    };
+}
+function table(name) {
+    const rows = () => [...(tableRows.get(name) || [])].sort((a, b) => compareKeys(a.id, b.id));
+    return {
+        schema: {
+            primKey: {keyPath: 'id'},
+            idxByName: indexedVersionTables.has(name) ? {version: {name: 'version'}} : {},
+        },
+        filter: predicate => collection(rows().filter(predicate)),
+        where(field) {
+            return {
+                equals: value => collection(rows().filter(row => row[field] === value)),
+                above: value => collection(rows().filter(row => compareKeys(row[field], value) > 0)),
+            };
         },
         get: async key => versions.has(key) ? {table: key, version: versions.get(key)} : undefined,
     };
@@ -331,5 +353,172 @@ await check('confirm persistence failure reverts in-memory receipt to pending an
     const retry = await migration('follow', async () => { sent++; return ok({r: 0, result: true}); });
     await assert.rejects(() => retry.run(), /尚未确认/);
     assert.equal(sent, 1);
+});
+await check('fake-indexeddb: multi-page keyset paging, ordering, checkpoint resume, and count parity', async () => {
+    const require = createRequire(import.meta.url);
+    let idb;
+    try {
+        idb = process.env.TOFU_TEST_DEPS ? require(resolve(process.env.TOFU_TEST_DEPS, 'fake-indexeddb')) : require('fake-indexeddb');
+    } catch (error) {
+        throw new Error('Missing IndexedDB test dependency. Run: npm install --prefix extension/tests --ignore-scripts', {cause: error});
+    }
+    const idbContext = vm.createContext({
+        chrome, URL, URLSearchParams, FormData, Blob, TextEncoder, TextDecoder, EventTarget, Event, CustomEvent, Request,
+        crypto: webcrypto,
+        console: {log() {}, debug() {}, info() {}, warning() {}, warn() {}, error() {}},
+        setTimeout, clearTimeout, queueMicrotask, structuredClone,
+        indexedDB: new idb.IDBFactory(), IDBKeyRange: idb.IDBKeyRange,
+    });
+    idbContext.self = idbContext;
+    const idbModules = new Map();
+    function syntheticIdb(name, exports) {
+        const mod = new vm.SyntheticModule(Object.keys(exports), function () {
+            for (const [key, value] of Object.entries(exports)) this.setExport(key, value);
+        }, {context: idbContext, identifier: resolve(root, name)});
+        idbModules.set(resolve(root, name), mod);
+    }
+    syntheticIdb('services/Job.js', {default: FakeJob});
+    syntheticIdb('services/diagnostics.js', {recordDiagnostic: async () => {}, newDiagnosticRunId: () => 'migration-idb-test'});
+    function createIdb(name) {
+        const filename = resolve(root, name);
+        if (idbModules.has(filename)) return idbModules.get(filename);
+        const mod = new vm.SourceTextModule(readFileSync(filename, 'utf8'), {context: idbContext, identifier: filename});
+        idbModules.set(filename, mod);
+        for (const specifier of mod.dependencySpecifiers) createIdb(resolve(dirname(filename), specifier));
+        return mod;
+    }
+    const idbServiceMod = createIdb('service.js');
+    await idbServiceMod.link((specifier, referencing) => idbModules.get(resolve(dirname(referencing.identifier), specifier)));
+    await idbServiceMod.evaluate();
+    const IdbService = idbServiceMod.namespace.default;
+    const IdbStorage = idbModules.get(resolve(root, 'storage.js')).namespace.default;
+    const {countVersionRows} = idbModules.get(resolve(root, 'tasks/migrate/MigrationTask.js')).namespace;
+    const IdbMigrateFollow = idbModules.get(resolve(root, 'tasks/migrate/follow.js')).namespace.default;
+    const IdbMigrateReview = idbModules.get(resolve(root, 'tasks/migrate/review.js')).namespace.default;
+    const IdbMigrateNote = idbModules.get(resolve(root, 'tasks/migrate/note.js')).namespace.default;
+
+    const storage = new IdbStorage(10);
+    await storage.global.open();
+    await storage.global.account.put({userId: 10, username: 'Source'});
+    await storage.local.open();
+    const localDb = storage.local;
+
+    // Seed all 6 migration tables with >100 matching rows on following & review, plus mixed stale versions
+    const followRows = [];
+    for (let i = 1; i <= 260; i++) {
+        followRows.push({id: i, version: i % 5 === 0 ? 1 : 2, user: {id: 1000 + i}});
+    }
+    await localDb.following.bulkPut(followRows);
+    await localDb.blacklist.bulkPut([
+        {id: 1, version: 2, user: {id: 2001}},
+        {id: 2, version: 1, user: {id: 2002}},
+        {id: 3, version: 2, user: {id: 2003}},
+    ]);
+    // Include falsy/zero and string keys on note (manual primary key) to exercise hasLastKey
+    await localDb.note.bulkPut([
+        {id: 0, version: 2, note: {title: 'Zero', fulltext: '<p>Zero note text</p>'}},
+        {id: 1, version: 1, note: {title: 'Old', fulltext: '<p>Old note text</p>'}},
+        {id: 'a-key', version: 2, note: {title: 'Str', fulltext: '<p>String key note</p>'}},
+    ]);
+    const reviewRows = [];
+    for (let i = 1; i <= 230; i++) {
+        reviewRows.push({
+            id: i, type: 'book', subject: 3000 + i, version: i % 4 === 0 ? 1 : 2,
+            review: {title: `Review ${i}`, fulltext: `<p>${'Original text '.repeat(15)}</p>`},
+        });
+    }
+    await localDb.review.bulkPut(reviewRows);
+    await localDb.interest.bulkPut([
+        {id: 1, type: 'book', subject: 4001, status: 'done', version: 2, interest: {comment: 'A'}},
+        {id: 2, type: 'book', subject: 4002, status: 'done', version: 1, interest: {comment: 'B'}},
+    ]);
+    await localDb.annotation.bulkPut([
+        {id: 1, subject: 5001, version: 2, annotation: {fulltext: '<p>Annotation 1</p>'}},
+        {id: 2, subject: 5002, version: 2, annotation: {fulltext: '<p>Annotation 2</p>'}},
+        {id: 3, subject: 5003, version: 1, annotation: {fulltext: '<p>Old annotation</p>'}},
+    ]);
+    for (const tableName of ['following', 'blacklist', 'note', 'review', 'interest', 'annotation']) {
+        await localDb.table('version').put({table: tableName, version: 2});
+    }
+
+    // 1. Count parity across indexed (following, blacklist, note) and fallback (review, interest, annotation) tables
+    const expectedCounts = {};
+    for (const tableName of ['following', 'blacklist', 'note', 'review', 'interest', 'annotation']) {
+        const tbl = localDb.table(tableName);
+        const indexedCount = await countVersionRows(tbl, 2);
+        const filterCount = await tbl.filter(row => row.version === 2).count();
+        assert.equal(indexedCount, filterCount, `count parity mismatch for ${tableName}`);
+        expectedCounts[tableName] = filterCount;
+    }
+    assert.equal(expectedCounts.following, 208);
+    assert.equal(expectedCounts.review, 173);
+    assert.equal(expectedCounts.note, 2);
+
+    // Verify Service.previewMigration() returns exact counts via real Storage + fake-indexeddb
+    const idbService = new IdbService();
+    const previewPlan = await idbService.previewMigration(10, Object.keys(fixtures).map(name => ({name: `migrate/${name}`})));
+    for (const sel of previewPlan.selections) {
+        assert.equal(sel.count, expectedCounts[sel.table], `previewMigration count mismatch for ${sel.table}`);
+    }
+
+    // 2. Multi-page keyset iteration & ordering on indexed table (following: 208 rows across 3 pages)
+    const expectedFollowIds = followRows.filter(row => row.version === 2).map(row => row.id);
+    const seenFollowIds = [];
+    const followTask = new IdbMigrateFollow();
+    followTask.init(async (_url, opts) => {
+        const uid = Number(opts.body.get('people'));
+        seenFollowIds.push(uid - 1000);
+        return ok({result: true});
+    }, logger, 90, clone(session), localDb, {id: 20}, false);
+    followTask.checkpoint = {kind: 'migration-v1', sourceUserId: 10, destinationUserId: 20, sourceVersion: 2, receipts: {}};
+    followTask.saveCheckpoint = async () => {};
+    await followTask.run();
+    assert.equal(followTask.total, 208);
+    assert.equal(followTask.completion, 208);
+    assert.deepEqual(seenFollowIds, expectedFollowIds);
+
+    // 3. Checkpoint resume across pages on unindexed fallback table (review: 173 rows across 2 pages)
+    const expectedReviewIds = reviewRows.filter(row => row.version === 2).map(row => row.id);
+    const preConfirmed = Object.fromEntries(expectedReviewIds.slice(0, 125).map(id => [String(id), 'confirmed']));
+    const resumedReviewIds = [];
+    const reviewTask = new IdbMigrateReview();
+    reviewTask.init(async () => ok({r: 0, result: true}), logger, 91, clone(session), localDb, {id: 20}, false);
+    reviewTask.checkpoint = {kind: 'migration-v1', sourceUserId: 10, destinationUserId: 20, sourceVersion: 2, receipts: {...preConfirmed}};
+    reviewTask.saveCheckpoint = async () => {};
+    const origWriteOnce = reviewTask.writeOnce.bind(reviewTask);
+    reviewTask.writeOnce = async (key, op, isSuccess) => {
+        const wasConfirmed = reviewTask.checkpoint.receipts[String(key)] === 'confirmed';
+        await origWriteOnce(key, op, isSuccess);
+        if (!wasConfirmed) resumedReviewIds.push(Number(key));
+    };
+    await reviewTask.run();
+    assert.equal(reviewTask.total, 173);
+    assert.equal(reviewTask.completion, 173);
+    assert.deepEqual(resumedReviewIds, expectedReviewIds.slice(125));
+
+    // 4. Falsy (0) and string primary keys are never skipped (note)
+    const noteTask = new IdbMigrateNote();
+    noteTask.init(async () => ok({id: 501}), logger, 92, clone(session), localDb, {id: 20}, false);
+    noteTask.checkpoint = {kind: 'migration-v1', sourceUserId: 10, destinationUserId: 20, sourceVersion: 2, receipts: {}};
+    noteTask.saveCheckpoint = async () => {};
+    const yieldedNoteIds = [];
+    for await (const row of noteTask.rows()) yieldedNoteIds.push(row.id);
+    assert.deepEqual(clone(yieldedNoteIds), [0, 'a-key']);
+
+    // 5. Mid-migration row deletion throws TaskError instead of silently truncating
+    const deletingTask = new IdbMigrateFollow();
+    deletingTask.init(async () => ok({result: true}), logger, 93, clone(session), localDb, {id: 20}, false);
+    deletingTask.checkpoint = {kind: 'migration-v1', sourceUserId: 10, destinationUserId: 20, sourceVersion: 2, receipts: {}};
+    deletingTask.saveCheckpoint = async () => {};
+    await assert.rejects(async () => {
+        let count = 0;
+        for await (const _row of deletingTask.rows()) {
+            count++;
+            if (count === 100) await localDb.following.where('id').above(150).delete();
+        }
+    }, /来源备份内容发生变化/);
+
+    storage.global.close();
+    localDb.close();
 });
 console.log(`migration regression: ${cases} cases passed; no live writes`);
