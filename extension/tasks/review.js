@@ -31,6 +31,13 @@ export default class Review extends Task {
         return contentNode.innerHTML;
     }
 
+    shouldFetchReview(incoming, stored) {
+        if (!stored || stored.fulltext == null) return true;
+        return incoming.update_time !== stored.update_time ||
+            incoming.title !== stored.title ||
+            incoming.abstract !== stored.abstract;
+    }
+
     async run() {
         let version = this.jobId;
         this.total = 0;
@@ -62,25 +69,27 @@ export default class Review extends Task {
                     const reviewId = numericId(review.id, '评论');
                     if (seenIds.has(reviewId)) continue;
                     seenIds.add(reviewId);
-                    let fulltext = await this.fetchReview(review.url);
                     let row = await this.storage.review.get(reviewId);
                     if (row) {
                         let lastVersion = row.version;
-                        row.version = version;
-                        if (fulltext !== row.review.fulltext) {
-                            !row.history && (row.history = {});
-                            row.history[lastVersion] = row.review;
-                            review.fulltext = fulltext;
-                            row.review = review;
+                        if (this.shouldFetchReview(review, row.review)) {
+                            let fulltext = await this.fetchReview(review.url);
+                            if (fulltext !== row.review?.fulltext) {
+                                !row.history && (row.history = {});
+                                row.history[lastVersion] = row.review;
+                                review.fulltext = fulltext;
+                                row.review = review;
+                            }
                         }
+                        row.version = version;
                     } else {
-                        review.fulltext = fulltext;
+                        review.fulltext = await this.fetchReview(review.url);
                         row = {
                             id: reviewId,
                             version: version,
                             type: type,
                             review: review,
-                        }
+                        };
                     }
                     await this.storage.review.put(row);
                     this.step();

@@ -2,13 +2,15 @@
 <html lang="zh-CN">
 <head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>豆伴</title><link rel="stylesheet" href="ui/app.css"><script src="vendor/zepto.min.js"></script></head>
 <body class="menu popup-page">
-    <header class="popup-brand"><img src="images/icon-48x48.png" alt=""><div><strong>豆伴</strong><small>把喜欢的，留在身边。</small></div></header>
-    <div class="popup-status" role="status"><strong id="popup-state">正在连接后台…</strong><p id="popup-detail">任务在后台运行，关闭弹窗不影响备份。</p></div>
-    <button class="menu-item primary" name="New">＋ 新建备份</button>
-    <button class="menu-item" name="Backup">▤ 翻阅我的档案 <span style="margin-left:auto">→</span></button>
-    <div class="popup-grid"><button class="menu-item" name="Start" disabled>▷ 继续服务</button><button class="menu-item" name="Stop" disabled>Ⅱ 停止服务</button></div>
-    <button class="menu-item" name="Tasks">查看任务中心 →</button>
-    <p class="popup-error" id="popup-error" role="alert" hidden></p>
+    <header class="popup-brand"><img src="images/icon-48x48.png" alt=""><div><h1>豆伴</h1><small>把喜欢的，留在身边。</small></div></header>
+    <main>
+        <div class="popup-status" role="status"><strong id="popup-state">正在连接后台…</strong><p id="popup-detail">任务在后台运行，关闭弹窗不影响备份。</p></div>
+        <button class="menu-item primary" name="New">＋ 新建备份</button>
+        <button class="menu-item" name="Backup">▤ 翻阅我的档案 <span style="margin-left:auto">→</span></button>
+        <div class="popup-grid"><button class="menu-item" name="Start" disabled>▷ 继续服务</button><button class="menu-item" name="Stop" disabled>Ⅱ 停止服务</button></div>
+        <button class="menu-item" name="Tasks">查看任务中心 →</button>
+        <p class="popup-error" id="popup-error" role="alert" hidden></p>
+    </main>
     <footer class="popup-footer"><button class="menu-item" name="Settings">设置</button><button class="menu-item" name="Help">使用帮助</button><button class="menu-item" name="About">关于</button></footer>
     <script type="module" src="popup.js"></script>
 </body></html>

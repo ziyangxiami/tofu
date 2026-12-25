@@ -27,7 +27,7 @@ import MigrateFollow from './tasks/migrate/follow.js';
 import MigrateInterest from './tasks/migrate/interest.js';
 import MigrateNote from './tasks/migrate/note.js';
 import MigrateReview from './tasks/migrate/review.js';
-import {validId} from './tasks/migrate/MigrationTask.js';
+import {validId, countVersionRows} from './tasks/migrate/MigrationTask.js';
 import {validateFetchTarget, validateFetchRedirect, assertNotChallengePage} from './tasks/_validation.js';
 
 const RPC_METHODS = new Set(['ping', 'start', 'stop', 'createJob', 'previewMigration', 'loadSettings', 'retryLastJob', 'cancelCurrentJob']);
@@ -584,7 +584,7 @@ export default class Service extends EventTarget {
                 const version = await storage.local.table('version').get(selection.table);
                 if (!version || !Number.isSafeInteger(version.version)) throw new Error(`${selection.label}没有已完成的备份。`);
                 selection.version = version.version;
-                selection.count = await storage.local.table(selection.table).filter(row => row.version === version.version).count();
+                selection.count = await countVersionRows(storage.local.table(selection.table), version.version);
             }
             // Preview performs reads even while the backup worker is stopped.
             const previewService = {requestInterval: this.requestInterval, logger: this.logger,
@@ -909,8 +909,19 @@ export default class Service extends EventTarget {
         const taskError = message => Object.assign(new Error(message), {name: 'TaskError'});
         const MAX_REDIRECTS = 5;
         const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+        const getHostname = resource => {
+            const urlStr = typeof resource === 'string' ? resource : (resource?.url || resource?.href || '');
+            if (!urlStr) return '';
+            try {
+                return new URL(urlStr).hostname.toLowerCase();
+            } catch (_) {
+                return '';
+            }
+        };
+        const isCloudinaryBypass = (resource, continuous) =>
+            continuous === true && getHostname(resource) === 'api.cloudinary.com';
 
-        let executeFetch = async (resource, init, continuous, retries) => {
+        let executeFetch = async (resource, init, continuous, retries, bypassPacing = false) => {
             const {url: targetUrl, includeCredentials} = validateFetchTarget(resource);
             if (includeCredentials) {
                 assertNotChallengePage(null, '网络请求', targetUrl.href);
@@ -926,49 +937,52 @@ export default class Service extends EventTarget {
             while (true) {
                 await service.continue();
                 if (isCancelled()) throw cancelError();
-                requestCount += 1;
-                let baseInterval = (service && typeof service.requestInterval === 'number') ? service.requestInterval : 1000;
-                const tasks = Array.isArray(service?._currentJob?.tasks) ? service._currentJob.tasks : [];
-                const estimatedItems = tasks.reduce((max, t) => Math.max(
-                    max,
-                    Number.isFinite(t?.total) ? t.total : 0,
-                    Number.isFinite(t?.completion) ? t.completion : 0
-                ), 0);
-                const expectedWebPages = isWebPage ? Math.ceil(estimatedItems / 15) : 0;
-                const pacing = Service.computePacing({
-                    baseInterval,
-                    adaptivePacing: service?.adaptivePacing !== false,
-                    estimatedItems,
-                    requestCount,
-                    isWebPage,
-                    expectedWebPages,
-                });
-                let interval = pacing.interval;
-                let delay = continuous ? 0 : lastRequest + interval - Date.now();
-                const coolingDown = delay > 0 && pacing.cooldown > 0;
-                if (service?._currentJob && typeof service._currentJob === 'object') {
-                    service._currentJob._pacing = {
-                        tier: pacing.tier,
-                        effectiveMs: pacing.effectiveBase,
-                        adaptive: pacing.active,
-                        coolingDown,
-                    };
-                    if (coolingDown) service.dispatchEvent(new Event('progress'));
-                }
-                if (delay > 0) {
-                    await Service.waitWithKeepAlive(delay);
-                    if (coolingDown && service?._currentJob && typeof service._currentJob === 'object') {
+                let interval = 0;
+                if (!bypassPacing) {
+                    requestCount += 1;
+                    let baseInterval = (service && typeof service.requestInterval === 'number') ? service.requestInterval : 1000;
+                    const tasks = Array.isArray(service?._currentJob?.tasks) ? service._currentJob.tasks : [];
+                    const estimatedItems = tasks.reduce((max, t) => Math.max(
+                        max,
+                        Number.isFinite(t?.total) ? t.total : 0,
+                        Number.isFinite(t?.completion) ? t.completion : 0
+                    ), 0);
+                    const expectedWebPages = isWebPage ? Math.ceil(estimatedItems / 15) : 0;
+                    const pacing = Service.computePacing({
+                        baseInterval,
+                        adaptivePacing: service?.adaptivePacing !== false,
+                        estimatedItems,
+                        requestCount,
+                        isWebPage,
+                        expectedWebPages,
+                    });
+                    interval = pacing.interval;
+                    let delay = continuous ? 0 : lastRequest + interval - Date.now();
+                    const coolingDown = delay > 0 && pacing.cooldown > 0;
+                    if (service?._currentJob && typeof service._currentJob === 'object') {
                         service._currentJob._pacing = {
                             tier: pacing.tier,
                             effectiveMs: pacing.effectiveBase,
                             adaptive: pacing.active,
-                            coolingDown: false,
+                            coolingDown,
                         };
-                        service.dispatchEvent(new Event('progress'));
+                        if (coolingDown) service.dispatchEvent(new Event('progress'));
                     }
-                    // The user may have stopped the service during a long wait.
-                    await service.continue();
-                    if (isCancelled()) throw cancelError();
+                    if (delay > 0) {
+                        await Service.waitWithKeepAlive(delay);
+                        if (coolingDown && service?._currentJob && typeof service._currentJob === 'object') {
+                            service._currentJob._pacing = {
+                                tier: pacing.tier,
+                                effectiveMs: pacing.effectiveBase,
+                                adaptive: pacing.active,
+                                coolingDown: false,
+                            };
+                            service.dispatchEvent(new Event('progress'));
+                        }
+                        // The user may have stopped the service during a long wait.
+                        await service.continue();
+                        if (isCancelled()) throw cancelError();
+                    }
                 }
 
                 try {
@@ -1064,17 +1078,22 @@ export default class Service extends EventTarget {
                 } finally {
                     // Failed network attempts count toward the same interval;
                     // otherwise retries can hammer the site without a pause.
-                    lastRequest = Date.now();
+                    if (!bypassPacing) {
+                        lastRequest = Date.now();
+                    }
                 }
             }
         };
 
         return (resource, init = {}, continuous = false, retries = 2) => {
+            if (isCloudinaryBypass(resource, continuous)) {
+                return executeFetch(resource, init, continuous, retries, true);
+            }
             // All task workers share one chain so the configured interval applies
             // globally instead of allowing several requests to wake at once.
             let result = requestChain.then(
-                () => executeFetch(resource, init, continuous, retries),
-                () => executeFetch(resource, init, continuous, retries)
+                () => executeFetch(resource, init, continuous, retries, false),
+                () => executeFetch(resource, init, continuous, retries, false)
             );
             requestChain = result.catch(() => undefined);
             return result;

@@ -10,6 +10,7 @@ export default class TabPanel extends EventTarget {
         this.$tabs.each((index, item) => {
             const link = item.querySelector?.('a');
             if (!link) return;
+            item.setAttribute?.('role', 'presentation');
             link.setAttribute('role', 'tab'); link.id = `tab-${item.dataset.tab}`;
             link.setAttribute('aria-controls', `panel-${item.dataset.tab}`);
             link.closest('ul')?.setAttribute('role', 'tablist');
