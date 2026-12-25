@@ -115,6 +115,10 @@ try {
         await page.evaluate(async () => { window.releaseMaintenance(); await window.maintenance; });
     });
     await check('settings validation and persisted value', async () => {
+        const optionTabRoles = await page.locator('.page-tab-link').evaluateAll(items => items.map(item => item.getAttribute('role')));
+        assert.equal(optionTabRoles.length, 5);
+        assert(optionTabRoles.every(role => role === 'presentation'), 'options tab wrappers must have role="presentation"');
+        assert.equal(await page.locator('.page-tab-link').first().evaluate(item => item.closest('ul')?.getAttribute('role')), 'tablist');
         await page.locator('a[href="#general"]').click();
         await page.locator('[name="service.requestInterval"]').fill('-2'); await page.locator('[name="save"]').click();
         await page.getByRole('alert').filter({hasText:'0.1'}).waitFor();
@@ -161,6 +165,10 @@ try {
         assert(!await page.locator('#minor-modal').innerText().then(text=>text.includes('late stale article')));
     });
     await check('all ten archive categories render and subcategories switch', async () => {
+        const explorerTabRoles = await page.locator('.page-tab-link').evaluateAll(items => items.map(item => item.getAttribute('role')));
+        assert.equal(explorerTabRoles.length, 10);
+        assert(explorerTabRoles.every(role => role === 'presentation'), 'explorer tab wrappers must have role="presentation"');
+        assert.equal(await page.locator('.page-tab-link').first().evaluate(item => item.closest('ul')?.getAttribute('role')), 'tablist');
         for (const tab of ['status','interest','review','annotation','note','photo','follow','doumail','doulist','board']) {
             await page.locator(`.page-tab-link[data-tab="${tab}"] a`).click();
             await page.locator(`.page-tab-content[name="${tab}"] .archive-summary, .page-tab-content[name="${tab}"] .empty-state, .page-tab-content[name="${tab}"] .state-message.is-danger`).waitFor();

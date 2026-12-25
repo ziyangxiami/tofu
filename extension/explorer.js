@@ -1,12 +1,13 @@
 'use strict';
 import TabPanel from './ui/tab.js';
 import Paginator from './ui/paginator.js';
+import Dexie from './vendor/dexie.js';
 import Storage from './storage.js';
 import ServiceProxy from "./services/ServiceProxy.js";
 import UI from './ui/interactions.js';
 import Content from './ui/safe-content.js';
 import Notification from './ui/notification.js';
-import Exporter, {formatRating} from './exporter.js';
+import Exporter, {formatRating, compareInterestRows} from './exporter.js';
 
 
 const PAGE_SIZE = 50;
@@ -77,7 +78,7 @@ class Panel {
         const rawId = location.search.replace(/^\?/, '');
         this.userId = /^[1-9]\d*$/.test(rawId) && Number.isSafeInteger(Number(rawId)) ? Number(rawId) : null;
         this.clear();
-        $(container).off('click.preview').on('click.preview', '.image.preview>img', event => PictureModal.show(event.currentTarget.dataset.src));
+        $(container).off('click.preview').on('click.preview', '.image.preview>button', event => PictureModal.show(event.currentTarget.dataset.src));
     }
 
     get storage() {
@@ -487,35 +488,38 @@ class Interest extends SegmentsPanel {
             return 0;
         }
         let currentVersion = versionInfo.version;
+        let start = this.pageSize * (this.page - 1);
         let collection;
         if (this.type === 'podcast' && this.status === 'mark') {
-            let [marked, listened] = await Promise.all([
-                storage.local.interest.where({ type: 'podcast', status: 'mark' }).toArray(),
-                storage.local.interest.where({ type: 'podcast', status: 'done' }).toArray(),
-            ]);
-            let subscribedRows = [...marked, ...listened.filter(row => row?.interest?.subscribed)];
-            subscribedRows.sort((a, b) => {
-                let tA = String(a.interest?.subscribe_time || a.interest?.create_time || '');
-                let tB = String(b.interest?.subscribe_time || b.interest?.create_time || '');
-                let cmp = tB.localeCompare(tA);
-                return cmp !== 0 ? cmp : (Number(b.id) - Number(a.id));
-            });
-            if (!total) total = subscribedRows.length;
-            let start = this.pageSize * (this.page - 1);
-            collection = subscribedRows.slice(start, start + this.pageSize);
-        } else {
-            collection = await storage.local.interest
-                //.where({ version: currentVersion, type: this.type, status: this.status })
-                .where({ type: this.type, status: this.status })
-                .offset(this.pageSize * (this.page - 1)).limit(this.pageSize)
+            let maxKey = () => Array.isArray(Dexie.maxKey) ? [[]] : Dexie.maxKey;
+            let range = () => storage.local.interest
+                .where('[podcastSub+podcastSortTime+id]')
+                .between([1, Dexie.minKey, Dexie.minKey], [1, maxKey(), maxKey()]);
+            collection = await range()
                 .reverse()
+                .offset(start)
+                .limit(this.pageSize)
                 .toArray();
             if (!total) {
-                total = await storage.local.interest
-                    //.where({ version: currentVersion, type: this.type, status: this.status })
-                    .where({ type: this.type, status: this.status })
-                    .count();
+                total = await range().count();
             }
+        } else {
+            let cacheKey = `${currentVersion}:${versionInfo.updated || ''}:${this.type}:${this.status}`;
+            let rows;
+            if (this._sortedCacheKey === cacheKey && Array.isArray(this._sortedRows)) {
+                rows = this._sortedRows;
+            } else {
+                rows = await storage.local.interest
+                    .where({ type: this.type, status: this.status })
+                    .toArray();
+                rows.sort((a, b) => compareInterestRows(a, b, {useSubscribeTime: false}));
+                this._sortedCacheKey = cacheKey;
+                this._sortedRows = rows;
+            }
+            if (!total) {
+                total = rows.length;
+            }
+            collection = rows.slice(start, start + this.pageSize);
         }
         storage.local.close();
         for (let {interest, version} of collection) {
@@ -706,16 +710,16 @@ class Note extends Panel {
             return 0;
         }
         let currentVersion = versionInfo.version;
-        let rows = await storage.local.note.toArray();
-        rows.sort((a, b) => {
-            let cmp = String(b.note?.create_time || '').localeCompare(String(a.note?.create_time || ''));
-            return cmp !== 0 ? cmp : (Number(b.id) - Number(a.id));
-        });
-        if (!total) {
-            total = rows.length;
-        }
         let start = this.pageSize * (this.page - 1);
-        let collection = rows.slice(start, start + this.pageSize);
+        let collection = await storage.local.note
+            .orderBy('[sortTime+id]')
+            .reverse()
+            .offset(start)
+            .limit(this.pageSize)
+            .toArray();
+        if (!total) {
+            total = await storage.local.note.count();
+        }
         storage.local.close();
         for (let {id, version, note} of collection) {
             let $note = $(TEMPLATE_NOTE);
@@ -873,8 +877,8 @@ const TEMPLATE_ALBUM = `\
 </div>`;
 const TEMPLATE_PHOTO = `\
 <div class="column photo is-one-quarter">
-  <figure class="image is-fullwidth" style="margin-bottom: 0.5rem; max-height: 170px; overflow: hidden;">
-    <a class="album-url"><img></a>
+  <figure class="image is-fullwidth" style="margin-bottom: 0.5rem;">
+    <button type="button" class="album-url"><img></button>
   </figure>
   <p class="subtitle is-size-7 description"></p>
 </div>`;
@@ -962,9 +966,13 @@ class Photo extends Panel {
         let $photos = $(TEMPLATE_COLUMNS);
         for (let { photo, version } of collection) {
             let $photo = $(TEMPLATE_PHOTO);
-            $photo.find('.image img').attr('src', photo.cover).click(() => {
-                PictureModal.show(photo.raw);
-            });
+            const description = (photo.description || '').trim();
+            $photo.find('.image img').attr('src', photo.cover);
+            $photo.find('.album-url')
+                .attr('aria-label', description ? `查看大图：${description}` : '查看大图')
+                .click(() => {
+                    PictureModal.show(photo.raw);
+                });
             $photo.find('.description').text(photo.description);
             version < currentVersion && $photo.addClass('is-obsolete');
             $photo.appendTo($photos);

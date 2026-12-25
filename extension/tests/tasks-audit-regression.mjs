@@ -359,6 +359,208 @@ await check('files: local storage errors are not swallowed', async () => {
     db.files.add = async () => { throw Object.assign(new Error('full'), {name: 'QuotaExceededError'}); };
     await assert.rejects(() => task.addFile('https://img1.doubanio.com/a.jpg', [], {}, 'test'), /full/);
 });
+await check('files: extractImages preloads albums, pre-filters <img outside rw tx, deduplicates first-seen, and writes in one rw tx', async () => {
+    const db = storage();
+    let rwTxCount = 0;
+    let inRwTx = false;
+    db.transaction = async (mode, ...args) => {
+        const fn = args.at(-1);
+        if (String(mode).includes('rw')) {
+            rwTxCount++;
+            inRwTx = true;
+            try { return await fn(); } finally { inRwTx = false; }
+        }
+        return await fn();
+    };
+    for (const name of ['album', 'photo', 'note', 'review', 'annotation', 'status']) {
+        db[name].toArray = async () => [...db[name].rows.values()].map(clone);
+    }
+    let albumGetCalls = 0;
+    db.album.get = async () => { albumGetCalls++; return undefined; };
+    await db.album.put({id: 10, album: {title: '旅行/2026', description: 'desc', url: 'https://www.douban.com/photos/album/10/', cover_url: 'https://img.doubanio.com/dup.jpg'}});
+    await db.photo.put({id: 100, album: 10, photo: {description: 'p1', url: 'https://www.douban.com/photos/photo/100/', cover: 'https://img.doubanio.com/dup.jpg', raw: 'https://img.doubanio.com/p1-raw.jpg'}});
+    await db.photo.put({id: 101, album: 999, photo: {description: 'orphan', url: 'https://www.douban.com/photos/photo/101/', cover: '', raw: 'https://img.doubanio.com/orphan-raw.jpg'}});
+    await db.note.put({id: 1, note: {title: 'Plain Note', abstract: 'a', url: 'https://www.douban.com/note/1/', fulltext: '<p>No images here</p>'}});
+    await db.note.put({id: 2, note: {title: 'Pic Note', abstract: 'b', url: 'https://www.douban.com/note/2/', fulltext: '<p><IMG src="https://img.doubanio.com/note-img.jpg"></p>'}});
+    await db.review.put({id: 3, review: {title: 'Plain Review', abstract: 'c', url: 'https://book.douban.com/review/3/', fulltext: 'text only'}});
+    await db.annotation.put({id: 4, annotation: {title: 'Pic Ann', abstract: 'd', url: 'https://book.douban.com/annotation/4/', fulltext: '<div><img src="https://img.doubanio.com/ann-img.jpg"></div>'}});
+    await db.status.put({id: 5, status: {sharing_url: 'https://www.douban.com/people/1/status/5/', images: [{large: {url: 'https://img.doubanio.com/dup.jpg'}, normal: {url: 'https://img.doubanio.com/st-n.jpg'}}]}});
+
+    // Use url-keyed files table to verify ConstraintError on existing rows and first-seen dedup
+    const existingUrls = new Set(['https://img.doubanio.com/ann-img.jpg']);
+    const added = [];
+    db.files.add = async row => {
+        assert.equal(inRwTx, true, 'files.add must run inside rw transaction');
+        if (existingUrls.has(row.url)) throw Object.assign(new Error('dup'), {name: 'ConstraintError'});
+        existingUrls.add(row.url);
+        added.push(clone(row));
+    };
+
+    const parser = await load('services/html_parser.js');
+    const parse = parser.namespace.default;
+    const {task} = await setup('files', async () => { throw new Error('unused'); }, db);
+    let parseCalls = 0;
+    task.parseHTML = (htmlStr, url) => {
+        assert.equal(inRwTx, false, 'parseHTML must not run inside rw transaction');
+        parseCalls++;
+        return parse(htmlStr, url);
+    };
+
+    await task.extractImages();
+    assert.equal(albumGetCalls, 0, 'extractImages must not issue per-photo album.get lookups');
+    assert.equal(parseCalls, 2, 'parseHTML must skip note/review/annotation rows without <img');
+    assert.equal(rwTxCount, 1, 'extractImages must write all candidates in one rw transaction');
+
+    const byUrl = new Map(added.map(r => [r.url, r]));
+    assert.deepEqual(byUrl.get('https://img.doubanio.com/dup.jpg').tags, ['相册'], 'first-seen album cover must win deduplication');
+    assert.equal(byUrl.get('https://img.doubanio.com/p1-raw.jpg').path, '相册/旅行／2026');
+    assert.equal(byUrl.get('https://img.doubanio.com/orphan-raw.jpg').path, '相册/未命名相册');
+    assert.equal(byUrl.get('https://img.doubanio.com/orphan-raw.jpg').meta.caption, '未命名相册');
+    assert.equal(byUrl.get('https://img.doubanio.com/note-img.jpg').path, '日记/Pic Note');
+    assert.equal(byUrl.get('https://img.doubanio.com/st-n.jpg').path, 'thumbnail');
+    assert.equal(byUrl.has('https://img.doubanio.com/ann-img.jpg'), false, 'existing URL ConstraintError must be swallowed');
+
+    // Non-ConstraintError inside the single rw transaction must propagate
+    db.files.add = async () => { throw Object.assign(new Error('disk full'), {name: 'QuotaExceededError'}); };
+    await assert.rejects(() => task.extractImages(), /disk full/);
+});
+await check('files: run uses id keyset pagination across pages and skips empty URLs', async () => {
+    const db = storage();
+    // Seed 105 rows: ids 10..114, with id 12 already saved and id 15 having empty url
+    for (let i = 0; i < 105; i++) {
+        const id = 10 + i;
+        await db.files.put({
+            id,
+            url: id === 15 ? '' : `https://img.doubanio.com/f-${id}.jpg`,
+            tags: ['照片'],
+            meta: {caption: `c=${id}`, alt: 'a|b', from: 'u'},
+            path: '相册/test',
+            ...(id === 12 ? {save: {public_id: 'already'}} : {}),
+        });
+    }
+    const aboveCursors = [];
+    db.files.filter = pred => ({
+        count: async () => [...db.files.rows.values()].filter(pred).length,
+    });
+    db.files.where = field => {
+        assert.equal(field, 'id');
+        return {
+            above(lastId) {
+                aboveCursors.push(lastId);
+                return {
+                    filter(pred) {
+                        return {
+                            limit(n) {
+                                return {
+                                    toArray: async () => [...db.files.rows.values()]
+                                        .filter(r => r.id > lastId)
+                                        .sort((a, b) => a.id - b.id)
+                                        .filter(pred)
+                                        .slice(0, n)
+                                        .map(clone),
+                                };
+                            },
+                        };
+                    },
+                };
+            },
+        };
+    };
+    const uploadedBodies = [];
+    const {task} = await setup('files', async (url, init, continuous) => {
+        assert.equal(url, 'https://api.cloudinary.com/v1_1/test-cloud/image/upload');
+        assert.equal(init.method, 'POST');
+        assert.equal(continuous, true);
+        uploadedBodies.push(Object.fromEntries(init.body.entries()));
+        return json({public_id: 'p', secure_url: 'https://res.cloudinary.com/p.jpg'});
+    }, db, {id: 1, uid: 'u1'});
+    task.extractImages = async () => {};
+
+    await task.run();
+    // 104 unsaved rows: page 1 has ids 10,11,13..110 (lastId=110), page 2 has ids 111..114 (4 rows < 100 -> stops)
+    assert.deepEqual(aboveCursors, [0, 110]);
+    assert.equal(uploadedBodies.length, 103);
+    assert.deepEqual((await db.files.get(15)).save, {skip: true});
+    assert.equal((await db.files.get(12)).save.public_id, 'already');
+    assert.equal((await db.files.get(114)).save.public_id, 'p');
+    const first = uploadedBodies.find(b => b.file === 'https://img.doubanio.com/f-10.jpg');
+    assert.equal(first.upload_preset, 'douban');
+    assert.equal(first.folder, 'u1/相册/test');
+    assert.equal(first.context, 'caption=c\\=10|alt=a\\|b|from=u');
+    assert.equal(task.completion, 104);
+});
+await check('files: run bounds upload concurrency and isolates errors without claiming new rows', async () => {
+    const makeKeysetDb = async count => {
+        const db = storage();
+        for (let i = 1; i <= count; i++) {
+            await db.files.put({id: i, url: `https://img.doubanio.com/c-${i}.jpg`, tags: ['照片'], meta: {}, path: 'p'});
+        }
+        db.files.filter = pred => ({count: async () => [...db.files.rows.values()].filter(pred).length});
+        db.files.where = () => ({
+            above: lastId => ({
+                filter: pred => ({
+                    limit: n => ({
+                        toArray: async () => [...db.files.rows.values()]
+                            .filter(r => r.id > lastId)
+                            .sort((a, b) => a.id - b.id)
+                            .filter(pred)
+                            .slice(0, n)
+                            .map(clone),
+                    }),
+                }),
+            }),
+        });
+        return db;
+    };
+
+    // Bounded concurrency check (maxInFlight === 4) and single this.fetch resolution
+    const db1 = await makeKeysetDb(10);
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const {task: t1} = await setup('files', async () => {
+        inFlight++;
+        if (inFlight > maxInFlight) maxInFlight = inFlight;
+        await new Promise(r => setTimeout(r, 5));
+        inFlight--;
+        return json({public_id: 'ok', secure_url: 'https://res.cloudinary.com/ok.jpg'});
+    }, db1, {id: 1, uid: 'u1'});
+    let fetchGetterCalls = 0;
+    const rawFetch = t1.fetch;
+    Object.defineProperty(t1, 'fetch', {get() { fetchGetterCalls++; return rawFetch; }});
+    t1.extractImages = async () => {};
+    await t1.run();
+    assert.equal(maxInFlight, 4, 'uploads must run concurrently bounded at UPLOAD_CONCURRENCY=4');
+    assert.equal(fetchGetterCalls, 1, 'this.fetch should be resolved once per run');
+
+    // Error isolation: row 2 fails with 500 while rows 1, 3, 4 are in-flight; rows 5..10 must never start,
+    // and in-flight rows must settle before run() rejects.
+    const db2 = await makeKeysetDb(10);
+    const started = [];
+    let active = 0;
+    const {task: t2} = await setup('files', async (_url, init) => {
+        const fileUrl = init.body.get('file');
+        const id = Number(fileUrl.match(/c-(\d+)\.jpg/)[1]);
+        started.push(id);
+        active++;
+        try {
+            if (id === 2) {
+                await new Promise(r => setTimeout(r, 2));
+                return json({}, 500);
+            }
+            await new Promise(r => setTimeout(r, 15));
+            return json({public_id: `ok-${id}`, secure_url: `https://res.cloudinary.com/${id}.jpg`});
+        } finally {
+            active--;
+        }
+    }, db2, {id: 1, uid: 'u1'});
+    t2.extractImages = async () => {};
+    await assert.rejects(() => t2.run(), /Cloudinary 接口异常/);
+    assert.equal(active, 0, 'all in-flight requests must settle before run() rejects');
+    assert.deepEqual(started.sort((a, b) => a - b), [1, 2, 3, 4], 'no new rows may be claimed after first error');
+    assert.equal((await db2.files.get(2)).save, undefined, 'failed row must not be marked saved');
+    assert.equal((await db2.files.get(1)).save.public_id, 'ok-1', 'settled successful in-flight row is saved');
+    assert.equal((await db2.files.get(5)).save, undefined, 'unclaimed row must remain unsaved');
+});
 for (const name of ['following', 'follower', 'blacklist']) {
     await check(`${name}: worker replay replaces only its partial snapshot`, async () => {
         const db = storage([{table: name, version: 1}]);
@@ -415,6 +617,117 @@ await check('doumail: wrapped HTML fragments save messages and preserve dates ac
     assert.equal((await db.doumail.get(22)).datetime, '2026-10-16 12:30');
     assert.equal(db.doumailContact.rows.size, 1);
 });
+for (const [label, moreValue] of [['undefined', undefined], ['null', null], ['empty string', ''], ['string false', 'false']]) {
+    await check(`doumail: treats json.more=${label} as no more pages`, async () => {
+        let requests = 0;
+        const {task, db} = await setup('doumail', async (_url, init) => {
+            if (init?.method !== 'POST') return html(mailContacts);
+            requests++;
+            const payload = {html: '<div class="chat" data="31"><div class="content">Only page</div></div>'};
+            if (moreValue !== undefined) payload.more = moreValue;
+            return json(payload);
+        });
+        await task.run();
+        assert.equal(requests, 1);
+        assert.equal(db.doumail.rows.size, 1);
+        assert.equal(db.doumailContact.rows.size, 1);
+        assert.equal(task.completion, 1);
+        assert.equal(task.total, 1);
+    });
+}
+for (const [label, moreValue] of [['positive integer 20', 20], ['string true', 'true'], ['positive integer string', '20']]) {
+    await check(`doumail: treats json.more=${label} as having more pages`, async () => {
+        let requests = 0;
+        const {task, db} = await setup('doumail', async (_url, init) => {
+            if (init?.method !== 'POST') return html(mailContacts);
+            requests++;
+            return json({
+                more: requests === 1 ? moreValue : false,
+                html: `<div class="chat" data="${40 + requests}"><div class="content">Page ${requests}</div></div>`,
+            });
+        });
+        await task.run();
+        assert.equal(requests, 2);
+        assert.equal(db.doumail.rows.size, 2);
+        assert.equal(db.doumailContact.rows.size, 1);
+        assert.equal(task.completion, 1);
+        assert.equal(task.total, 1);
+    });
+}
+const twoMailContacts = '<div class="doumail-list"><ul>' +
+    '<li><span class="operations"><a class="post_link report" data-id="10" data-sname="失效会话"></a></span><div class="title"><a class="url" href="https://www.douban.com/doumail/10/"></a></div></li>' +
+    '<li><span class="operations"><a class="post_link report" data-id="11" data-sname="正常联系人"></a></span><div class="title"><a class="url" href="https://www.douban.com/doumail/11/"></a></div></li>' +
+    '</ul></div>';
+await check('doumail: skips a contact returning json.err and saves remaining valid contacts', async () => {
+    const warnings = [];
+    const {task, db} = await setup('doumail', async (_url, init) => {
+        if (init?.method !== 'POST') return html(twoMailContacts);
+        const targetId = init.body.get('target_id');
+        if (targetId === '10') return json({err: 'contact_unavailable', more: false, html: ''});
+        return json({more: false, html: '<div class="chat" data="110"><div class="content">Saved message</div></div>'});
+    });
+    task.logger = {debug() {}, warning: msg => warnings.push(msg), error() {}};
+    await task.run();
+    assert.equal(db.doumailContact.rows.size, 1);
+    assert.equal(await db.doumailContact.get(10), undefined);
+    assert.equal((await db.doumailContact.get(11)).id, 11);
+    assert.equal((await db.doumail.get(110)).content, 'Saved message');
+    assert.equal(task.completion, 1);
+    assert.equal(task.total, 1);
+    assert(warnings.some(m => m.includes('失效会话')));
+    assert(warnings.some(m => m.includes('跳过 1 个会话') && m.includes('已保存 1 个有效会话')));
+    assert.match(task.warning, /跳过 1 个会话.*已保存 1 个有效会话/);
+});
+await check('doumail: skips a contact failing on page 2 without leaving orphan messages from page 1', async () => {
+    const warnings = [];
+    const {task, db} = await setup('doumail', async (_url, init) => {
+        if (init?.method !== 'POST') return html(twoMailContacts);
+        const targetId = init.body.get('target_id');
+        const start = init.body.get('start');
+        if (targetId === '10' && start === '0') {
+            return json({more: true, html: '<div class="chat" data="101"><div class="content">Page 1 orphan</div></div>'});
+        }
+        if (targetId === '10') {
+            return json({err: 'contact_unavailable', more: false, html: ''});
+        }
+        return json({more: false, html: '<div class="chat" data="111"><div class="content">Saved message</div></div>'});
+    });
+    task.logger = {debug() {}, warning: msg => warnings.push(msg), error() {}};
+    await task.run();
+    assert.equal(await db.doumailContact.get(10), undefined);
+    assert.equal(await db.doumail.get(101), undefined);
+    assert.equal((await db.doumailContact.get(11)).id, 11);
+    assert.equal((await db.doumail.get(111)).content, 'Saved message');
+    assert.equal(db.doumail.rows.size, 1);
+    assert.match(task.warning, /跳过 1 个会话.*已保存 1 个有效会话/);
+});
+await check('doumail: fails closed when every contact returns json.err', async () => {
+    const {task, db} = await setup('doumail', async (_url, init) => {
+        if (init?.method !== 'POST') return html(twoMailContacts);
+        return json({err: 'denied', more: false, html: ''});
+    });
+    await assert.rejects(() => task.run(), /豆邮接口返回错误或无效内容/);
+    assert.equal(db.doumailContact.rows.size, 0);
+    assert.equal(task.completion, 0);
+});
+for (const [label, payload] of [
+    ['null payload', null],
+    ['array payload', []],
+    ['non-string html', {more: false, html: null}],
+    ['negative more', {more: -1, html: ''}],
+    ['NaN more', {more: Number.NaN, html: ''}],
+    ['object more', {more: {}, html: ''}],
+    ['invalid string more', {more: 'yes', html: ''}],
+]) {
+    await check(`doumail: rejects invalid loadmore payload (${label})`, async () => {
+        const {task, db} = await setup('doumail', async (_url, init) => {
+            if (init?.method !== 'POST') return html(mailContacts);
+            return {status: 200, json: async () => payload};
+        });
+        await assert.rejects(() => task.run(), /豆邮接口返回错误或无效内容/);
+        assert.equal(db.doumailContact.rows.size, 0);
+    });
+}
 await check('HTML pagination rejects invalid totalPage instead of silently stopping after page one', async () => {
     const helper = await load('tasks/_validation.js');
     const parser = await load('services/html_parser.js');
@@ -1103,5 +1416,359 @@ await check('diagnostics: note.api event is registered and persists only allowed
     assert.equal(entry.url, undefined);
     assert.equal(entry.cookie, undefined);
     assert.equal(entry.body, undefined);
+});
+await check('status: incremental run skips fulltext fetch for stored long statuses, advances cursor, and fails on new fulltext error', async () => {
+    const db = storage([{table: 'status', version: 1, lastId: ''}]);
+    const longText = 'A'.repeat(145) + '...';
+    const existing = {id: 200, created: 1000, status: {id: '200', text: 'Saved fulltext 200'}};
+    await db.status.put(existing);
+    const fulltextIds = [];
+    const cursors = [];
+    const {task} = await setup('status', async url => {
+        if (url.includes('/user_timeline/')) {
+            const maxId = new URL(url).searchParams.get('max_id');
+            cursors.push(maxId);
+            if (maxId === '') {
+                return json({
+                    items: [
+                        {status: {id: '200', text: longText}},
+                        {status: {id: '199', text: longText}},
+                        {status: {id: '199', text: 'duplicate on same page'}},
+                    ],
+                });
+            }
+            return json({items: []});
+        }
+        const match = url.match(/\/status\/(\d+)/);
+        fulltextIds.push(match[1]);
+        return json({id: match[1], text: `Fetched fulltext ${match[1]}`});
+    }, db, {id: 1, statuses_count: 2});
+    await task.run();
+    assert.deepEqual(fulltextIds, ['199']);
+    assert.deepEqual(cursors, ['', '199']);
+    assert.equal((await db.status.get(200)).status.text, 'Saved fulltext 200');
+    assert.equal((await db.status.get(199)).status.text, 'Fetched fulltext 199');
+    assert.equal(task.completion, 2);
+
+    const dupDb = storage([{table: 'status', version: 1, lastId: ''}]);
+    const origGet = dupDb.status.get.bind(dupDb.status);
+    let getCalls = 0;
+    dupDb.status.get = async id => {
+        getCalls++;
+        // Simulate a same-page duplicate reaching storage.status.add() to verify ConstraintError guard.
+        if (id === 300 && getCalls === 2) return undefined;
+        return origGet(id);
+    };
+    let page = 0;
+    const dupRun = await setup('status', async () => {
+        page++;
+        return json({items: page === 1 ? [{status: {id: '300', text: 'first'}}, {status: {id: '300', text: 'dup'}}] : []});
+    }, dupDb, {id: 1, statuses_count: 1});
+    await dupRun.task.run();
+    assert.equal((await dupDb.status.get(300)).status.text, 'first');
+
+    const failDb = storage([{table: 'status', version: 1, lastId: ''}]);
+    await failDb.status.put(existing);
+    const failRun = await setup('status', async url => {
+        if (url.includes('/user_timeline/')) {
+            return json({items: [{status: {id: '201', text: longText}}]});
+        }
+        return json({}, 500);
+    }, failDb, {id: 1, statuses_count: 2});
+    await assert.rejects(() => failRun.task.run(), /服务器返回错误/);
+    assert.deepEqual(await failDb.status.get(200), existing);
+    assert.equal(await failDb.status.get(201), undefined);
+});
+await check('review: incremental run skips unchanged records, refetches changed metadata or missing fulltext with history, and preserves state on failure', async () => {
+    const db = storage([{table: 'review', version: 1}]);
+    await db.review.put({
+        id: 10, version: 1, type: 'book',
+        review: {id: '10', url: 'https://book.douban.com/review/10/', update_time: '2026-01-01', title: 'Same', abstract: 'Same abs', fulltext: '<p>Saved 10</p>'},
+    });
+    await db.review.put({
+        id: 11, version: 1, type: 'book',
+        review: {id: '11', url: 'https://book.douban.com/review/11/', update_time: '2026-01-01', title: 'Old Title', abstract: 'Abs 11', fulltext: '<p>Old 11</p>'},
+    });
+    await db.review.put({
+        id: 12, version: 1, type: 'book',
+        review: {id: '12', url: 'https://book.douban.com/review/12/', update_time: '2026-01-01', title: 'Title 12', abstract: 'Old abs', fulltext: '<p>Old 12</p>'},
+    });
+    await db.review.put({
+        id: 13, version: 1, type: 'book',
+        review: {id: '13', url: 'https://book.douban.com/review/13/', update_time: '2026-01-01', title: 'Title 13', abstract: 'Abs 13'},
+    });
+    const fetchedDetails = [];
+    const {task} = await setup('review', async url => {
+        if (url.includes('/rexxar/')) {
+            const type = new URL(url).searchParams.get('type');
+            if (type !== 'book') return json({start: 0, count: 50, total: 0, reviews: []});
+            return json({
+                start: 0, count: 50, total: 4,
+                reviews: [
+                    {id: '10', url: 'https://book.douban.com/review/10/', update_time: '2026-01-01', title: 'Same', abstract: 'Same abs'},
+                    {id: '11', url: 'https://book.douban.com/review/11/', update_time: '2026-01-01', title: 'New Title', abstract: 'Abs 11'},
+                    {id: '12', url: 'https://book.douban.com/review/12/', update_time: '2026-01-01', title: 'Title 12', abstract: 'New abs'},
+                    {id: '13', url: 'https://book.douban.com/review/13/', update_time: '2026-01-01', title: 'Title 13', abstract: 'Abs 13'},
+                ],
+            });
+        }
+        const id = url.match(/\/review\/(\d+)\//)[1];
+        fetchedDetails.push(id);
+        return html(`<div class="review-content"><p>Fetched ${id}</p></div>`);
+    }, db);
+    await task.run();
+    assert.deepEqual(fetchedDetails, ['11', '12', '13']);
+    const r10 = await db.review.get(10);
+    assert.equal(r10.version, 2);
+    assert.equal(r10.review.fulltext, '<p>Saved 10</p>');
+    assert.equal(r10.history, undefined);
+    const r11 = await db.review.get(11);
+    assert.equal(r11.version, 2);
+    assert.equal(r11.review.fulltext, '<p>Fetched 11</p>');
+    assert.equal(r11.history[1].fulltext, '<p>Old 11</p>');
+    assert.equal(r11.history[1].title, 'Old Title');
+    const r12 = await db.review.get(12);
+    assert.equal(r12.version, 2);
+    assert.equal(r12.review.fulltext, '<p>Fetched 12</p>');
+    assert.equal(r12.history[1].fulltext, '<p>Old 12</p>');
+    const r13 = await db.review.get(13);
+    assert.equal(r13.version, 2);
+    assert.equal(r13.review.fulltext, '<p>Fetched 13</p>');
+    assert.equal(task.completion, 4);
+    assert.equal((await db.version.get('review')).version, 2);
+
+    const failDb = storage([{table: 'review', version: 1}]);
+    const saved = {id: 20, version: 1, type: 'book', review: {id: '20', url: 'https://book.douban.com/review/20/', update_time: '2026-01-01', title: 'T', abstract: 'Old', fulltext: '<p>Saved</p>'}};
+    await failDb.review.put(saved);
+    const failRun = await setup('review', async url => {
+        if (url.includes('/rexxar/')) {
+            const type = new URL(url).searchParams.get('type');
+            if (type !== 'book') return json({start: 0, count: 50, total: 0, reviews: []});
+            return json({start: 0, count: 50, total: 1, reviews: [{id: '20', url: 'https://book.douban.com/review/20/', update_time: '2026-01-01', title: 'T', abstract: 'Edited'}]});
+        }
+        return html('', 500);
+    }, failDb);
+    await assert.rejects(() => failRun.task.run(), /评论正文获取失败/);
+    assert.deepEqual(await failDb.review.get(20), saved);
+    assert.equal((await failDb.version.get('review')).version, 1);
+});
+await check('annotation: run(), crawlWebpage(), and supplementWebTopicAnnotations() skip unchanged records, refetch edits with history, and preserve richer subject', async () => {
+    const parser = await load('services/html_parser.js');
+    const parse = parser.namespace.default;
+    const richSubject = {id: '34996404', title: '苏东坡新传', url: 'https://book.douban.com/subject/34996404/', rating: {value: 9.4, count: 9291}};
+
+    // Part 1: Annotation.run() + supplementWebTopicAnnotations()
+    const db1 = storage([{table: 'annotation', version: 1}]);
+    await db1.annotation.put({
+        id: 101, version: 1, subject: 34996404,
+        annotation: {
+            id: '101', url: 'https://book.douban.com/annotation/101/',
+            update_time: '2026-01-01', title: 'Same', abstract: 'Same abs', chapter: 'Ch 1', page: '12',
+            fulltext: '<p>Saved 101</p>', subject: richSubject,
+        },
+    });
+    await db1.annotation.put({
+        id: 102, version: 1, subject: 34996404,
+        annotation: {
+            id: '102', url: 'https://book.douban.com/annotation/102/',
+            update_time: '2026-01-01', title: 'Same', abstract: 'Same abs', chapter: 'Ch 1', page: '12',
+            fulltext: '<p>Old 102</p>', subject: richSubject,
+        },
+    });
+    await db1.annotation.put({
+        id: 103, version: 1, subject: 34996404,
+        annotation: {
+            id: '103', url: 'https://book.douban.com/annotation/103/',
+            update_time: '2026-01-01', title: 'Same', abstract: 'Same abs', chapter: 'Ch 1', page: '10',
+            fulltext: '<p>Old 103</p>', subject: richSubject,
+        },
+    });
+    await db1.annotation.put({
+        id: 508745581, version: 1, subject: 34996404,
+        annotation: {
+            id: '508745581', url: 'https://www.douban.com/topic/508745581/',
+            update_time: '2026-12-15 19:56:31', title: '而书独存', abstract: '后五百岁', chapter: '第九章书斋内外', page: '',
+            fulltext: '<p>Saved topic 508745581</p>', source_type: 'topic', subject: richSubject,
+        },
+    });
+    await db1.annotation.put({
+        id: 508745582, version: 1, subject: 34996404,
+        annotation: {
+            id: '508745582', url: 'https://www.douban.com/topic/508745582/',
+            update_time: '2026-12-15 19:56:31', title: '旧题', abstract: '旧摘要', chapter: '旧章', page: '',
+            fulltext: '<p>Old topic 508745582</p>', source_type: 'topic', subject: richSubject,
+        },
+    });
+
+    const supplementHtml = `
+      <div class="annotations-item">
+        <div class="book-cover"><img src="https://img.example/book.jpg" /></div>
+        <div class="annotations-context">
+          <h3><a href="https://book.douban.com/people/1714845/annotation/34996404/" title="苏东坡新传">苏东坡新传 (2)</a></h3>
+          <ul class="rnotes">
+            <li class="item">
+              <h5><a href="https://www.douban.com/topic/508745581/">而书独存</a></h5>
+              <div class="reading-note"><div class="abstract">后五百岁</div></div>
+            </li>
+            <li class="item">
+              <h5><a href="https://www.douban.com/topic/508745582/">旧题</a></h5>
+              <div class="reading-note"><div class="abstract">新摘要</div></div>
+            </li>
+          </ul>
+        </div>
+      </div>
+    `;
+
+    const fetchedDetailUrls1 = [];
+    const run1 = await setup('annotation', async url => {
+        if (url.includes('/rexxar/api/v2/user/1714845/annotations')) {
+            return json({
+                total: 3,
+                collections: [{
+                    subject: {id: '34996404', title: '苏东坡新传'},
+                    annotations: [
+                        {id: '101', url: 'https://book.douban.com/annotation/101/', update_time: '2026-01-01', title: 'Same', abstract: 'Same abs', chapter: 'Ch 1', page: '12'},
+                        {id: '102', url: 'https://book.douban.com/annotation/102/', update_time: '2026-01-01', title: 'Same', abstract: 'Same abs', chapter: 'Ch 2', page: '12'},
+                        {id: '103', url: 'https://book.douban.com/annotation/103/', update_time: '2026-01-01', title: 'Same', abstract: 'Same abs', chapter: 'Ch 1', page: '20'},
+                    ],
+                }],
+            });
+        }
+        if (url.includes('book.douban.com/people/1714845/annotation/')) return html(supplementHtml);
+        fetchedDetailUrls1.push(url);
+        if (url.includes('/annotation/102/')) return html('<div id="link-report"><p>New 102</p></div>');
+        if (url.includes('/annotation/103/')) return html('<div id="link-report"><p>New 103</p></div>');
+        if (url.includes('/group/topic/508745582')) {
+            return json({
+                id: '508745582', title: '旧题', abstract: '新摘要',
+                content: '<p>New topic 508745582</p>',
+                create_time: '2026-12-15 05:16:05', update_time: '2026-12-16 00:00:00',
+            });
+        }
+        return html('', 404);
+    }, db1, {id: 1714845, uid: '1714845'});
+    run1.task.parseHTML = parse;
+    await run1.task.run();
+
+    assert.equal(fetchedDetailUrls1.some(u => u.includes('101')), false, 'unchanged API annotation must not refetch');
+    assert.equal(fetchedDetailUrls1.some(u => u.includes('508745581')), false, 'unchanged supplement topic annotation must not refetch');
+    assert.equal(fetchedDetailUrls1.length, 3);
+
+    const a101 = await db1.annotation.get(101);
+    assert.equal(a101.version, 2);
+    assert.equal(a101.annotation.fulltext, '<p>Saved 101</p>');
+    assert.equal(a101.annotation.subject.rating.value, 9.4);
+    assert.equal(a101.history, undefined);
+
+    const a102 = await db1.annotation.get(102);
+    assert.equal(a102.version, 2);
+    assert.equal(a102.annotation.fulltext, '<p>New 102</p>');
+    assert.equal(a102.history[1].fulltext, '<p>Old 102</p>');
+    assert.equal(a102.annotation.subject.rating.value, 9.4);
+
+    const a103 = await db1.annotation.get(103);
+    assert.equal(a103.version, 2);
+    assert.equal(a103.annotation.fulltext, '<p>New 103</p>');
+    assert.equal(a103.history[1].fulltext, '<p>Old 103</p>');
+
+    const t581 = await db1.annotation.get(508745581);
+    assert.equal(t581.version, 2);
+    assert.equal(t581.annotation.fulltext, '<p>Saved topic 508745581</p>');
+    assert.equal(t581.annotation.chapter, '第九章书斋内外');
+    assert.equal(t581.annotation.subject.rating.value, 9.4);
+    assert.equal(t581.history, undefined);
+
+    const t582 = await db1.annotation.get(508745582);
+    assert.equal(t582.version, 2);
+    assert.equal(t582.annotation.fulltext, '<p>New topic 508745582</p>');
+    assert.equal(t582.history[1].fulltext, '<p>Old topic 508745582</p>');
+    assert.equal(t582.annotation.subject.rating.value, 9.4);
+    assert.equal(run1.task.completion, 5);
+    assert.equal((await db1.version.get('annotation')).version, 2);
+
+    // Part 2: Annotation.crawlWebpage() skips both unchanged /topic/ and unchanged /annotation/ records
+    const db2 = storage([{table: 'annotation', version: 1}]);
+    await db2.annotation.put({
+        id: 508745581, version: 1, subject: 34996404,
+        annotation: {
+            id: '508745581', url: 'https://www.douban.com/topic/508745581/',
+            update_time: '2026-12-15 19:56:31', title: '而书独存', abstract: '后五百岁', chapter: '第九章书斋内外', page: '',
+            fulltext: '<p>Saved topic</p>', source_type: 'topic', subject: richSubject,
+        },
+    });
+    await db2.annotation.put({
+        id: 148937726, version: 1, subject: 34996404,
+        annotation: {
+            id: '148937726', url: 'https://book.douban.com/annotation/148937726/',
+            title: '多少念念不忘', abstract: '旧笔记摘要', chapter: '多少念念不忘', page: '',
+            fulltext: 'Legacy annotation body', subject: richSubject,
+        },
+    });
+    const webFallbackHtml = `
+      <div class="annotations-item">
+        <div class="book-cover"><img src="https://img.example/book.jpg" /></div>
+        <div class="annotations-context">
+          <h3><a href="https://book.douban.com/people/1714845/annotation/34996404/" title="苏东坡新传">苏东坡新传 (2)</a></h3>
+          <ul class="rnotes">
+            <li class="item">
+              <h5><a href="https://www.douban.com/topic/508745581/">而书独存</a></h5>
+              <div class="reading-note"><div class="abstract">后五百岁</div></div>
+            </li>
+            <li class="item">
+              <h5><a href="https://book.douban.com/annotation/148937726/">多少念念不忘</a></h5>
+              <div class="reading-note"><div class="abstract">旧笔记摘要</div></div>
+            </li>
+          </ul>
+        </div>
+      </div>
+    `;
+    let webDetailFetches = 0;
+    const run2 = await setup('annotation', async url => {
+        if (url.includes('/rexxar/api/v2/user/1714845/annotations')) return json({total: 0, collections: []});
+        if (url.includes('book.douban.com/people/1714845/annotation/')) return html(webFallbackHtml);
+        webDetailFetches++;
+        return html('', 500);
+    }, db2, {id: 1714845, uid: '1714845'});
+    run2.task.parseHTML = parse;
+    await run2.task.run();
+    assert.equal(webDetailFetches, 0, 'crawlWebpage must issue 0 detail fetches for unchanged records');
+    assert.equal((await db2.annotation.get(508745581)).version, 2);
+    assert.equal((await db2.annotation.get(508745581)).annotation.subject.rating.value, 9.4);
+    assert.equal((await db2.annotation.get(148937726)).version, 2);
+    assert.equal((await db2.annotation.get(148937726)).annotation.subject.rating.value, 9.4);
+    assert.equal(run2.task.completion, 2);
+
+    // Part 3: Failed detail fetch in crawlWebpage on edited item preserves old row and version
+    const db3 = storage([{table: 'annotation', version: 1}]);
+    const oldLegacy = {
+        id: 148937726, version: 1, subject: 34996404,
+        annotation: {
+            id: '148937726', url: 'https://book.douban.com/annotation/148937726/',
+            title: '旧标题', abstract: '旧笔记摘要', chapter: '旧标题', page: '',
+            fulltext: 'Legacy annotation body', subject: richSubject,
+        },
+    };
+    await db3.annotation.put(oldLegacy);
+    const run3 = await setup('annotation', async url => {
+        if (url.includes('/rexxar/api/v2/user/1714845/annotations')) return json({total: 0, collections: []});
+        if (url.includes('book.douban.com/people/1714845/annotation/')) {
+            return html(`
+              <div class="annotations-item">
+                <div class="annotations-context">
+                  <h3><a href="https://book.douban.com/people/1714845/annotation/34996404/" title="苏东坡新传">苏东坡新传</a></h3>
+                  <ul class="rnotes"><li class="item">
+                    <h5><a href="https://book.douban.com/annotation/148937726/">新标题</a></h5>
+                    <div class="reading-note"><div class="abstract">旧笔记摘要</div></div>
+                  </li></ul>
+                </div>
+              </div>
+            `);
+        }
+        return html('', 500);
+    }, db3, {id: 1714845, uid: '1714845'});
+    run3.task.parseHTML = parse;
+    await assert.rejects(() => run3.task.run(), /读书笔记正文获取失败/);
+    assert.deepEqual(await db3.annotation.get(148937726), oldLegacy);
+    assert.equal((await db3.version.get('annotation')).version, 1);
 });
 console.log(`task audit regression: ${checks} passed`);

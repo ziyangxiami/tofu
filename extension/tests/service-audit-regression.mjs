@@ -438,4 +438,93 @@ assert.equal(filesCalls, 1, 'retry must re-run Files after upstream Photo task')
     assert.equal(pacedSvc._currentJob._pacing.adaptive, true);
 }
 
+// Cloudinary continuous uploads bypass Douban requestChain and pacing without weakening pause/cancel/POST/logging guarantees.
+{
+    const cloudLogs = [];
+    let progressEvents = 0;
+    let continueCalls = 0;
+    let cancelled = false;
+    const cloudSvc = {
+        requestInterval: 1000,
+        adaptivePacing: true,
+        _currentJob: {tasks: [{total: 7085, completion: 0}], _pacing: {tier: 'normal', effectiveMs: 1000, adaptive: false, coolingDown: false}},
+        logger: {debug: (...args) => cloudLogs.push(args), error: (...args) => cloudLogs.push(args)},
+        dispatchEvent(ev) { if (ev?.type === 'progress') progressEvents++; },
+        async continue() { continueCalls++; },
+    };
+    const origWait = Service.waitWithKeepAlive;
+    let waitCalls = 0;
+    Service.waitWithKeepAlive = async () => { waitCalls++; };
+
+    let releaseDouban;
+    const doubanGate = new Promise(r => { releaseDouban = r; });
+    let cloudInFlight = 0;
+    let maxCloudInFlight = 0;
+    let cloudStarted = 0;
+    let releaseCloud;
+    const cloudGate = new Promise(r => { releaseCloud = r; });
+
+    context.fetch = async (resource) => {
+        const u = typeof resource === 'string' ? resource : resource.url;
+        if (u.includes('douban.com')) {
+            await doubanGate;
+            return {status: 200};
+        }
+        cloudInFlight++;
+        cloudStarted++;
+        if (cloudInFlight > maxCloudInFlight) maxCloudInFlight = cloudInFlight;
+        await cloudGate;
+        cloudInFlight--;
+        return {status: 200};
+    };
+
+    const fetcher = Service.getFetchURL(cloudSvc, () => cancelled);
+    // Start a blocking Douban request on requestChain
+    const doubanReq = fetcher('https://m.douban.com/rexxar/api/v2/user/1/notes', {}, false, 0);
+    await tick();
+    const pacingAfterDouban = JSON.parse(JSON.stringify(cloudSvc._currentJob._pacing));
+
+    // Launch two continuous Cloudinary uploads while Douban request is blocked
+    const c1 = fetcher('https://api.cloudinary.com/v1_1/demo/image/upload?secret=cloud-secret-1', {method: 'POST', body: 'cloud-secret-body'}, true, 2);
+    const c2 = fetcher('https://api.cloudinary.com/v1_1/demo/image/upload?secret=cloud-secret-2', {method: 'POST', body: 'cloud-secret-body'}, true, 2);
+    await tick();
+    assert.equal(cloudStarted, 2, 'continuous Cloudinary uploads must bypass blocked Douban requestChain');
+    assert.equal(maxCloudInFlight, 2, 'continuous Cloudinary uploads must run concurrently');
+    assert.deepEqual(JSON.parse(JSON.stringify(cloudSvc._currentJob._pacing)), pacingAfterDouban, 'Cloudinary bypass must not mutate _pacing');
+
+    releaseCloud();
+    await Promise.all([c1, c2]);
+    assert.equal(progressEvents, 2, 'Cloudinary bypass must still dispatch progress events');
+    assert(continueCalls >= 3, 'Cloudinary bypass must still call service.continue()');
+    assert(!JSON.stringify(cloudLogs).includes('cloud-secret-'), 'Cloudinary secrets must not enter service logs');
+
+    // Non-continuous Cloudinary request must still queue behind Douban requestChain
+    let nonContStarted = false;
+    context.fetch = async () => { nonContStarted = true; return {status: 200}; };
+    const nonContCloud = fetcher('https://api.cloudinary.com/v1_1/demo/image/upload', {method: 'POST'}, false, 0);
+    await tick();
+    assert.equal(nonContStarted, false, 'non-continuous Cloudinary request must remain queued on requestChain');
+
+    releaseDouban();
+    await Promise.all([doubanReq, nonContCloud]);
+    assert.equal(nonContStarted, true);
+
+    // POST to Cloudinary must still not retry on network error
+    let postAttempts = 0;
+    context.fetch = async () => { postAttempts++; throw new Error('cloudinary network drop'); };
+    await assert.rejects(
+        () => fetcher('https://api.cloudinary.com/v1_1/demo/image/upload', {method: 'POST', body: 'x'}, true, 2),
+        /cloudinary network drop/
+    );
+    assert.equal(postAttempts, 1, 'Cloudinary POST must not be retried automatically');
+
+    // Cancellation must still reject Cloudinary requests
+    cancelled = true;
+    await assert.rejects(
+        () => fetcher('https://api.cloudinary.com/v1_1/demo/image/upload', {method: 'POST'}, true, 0),
+        /任务已取消/
+    );
+    Service.waitWithKeepAlive = origWait;
+}
+
 console.log('Service retry, cancel, credential stripping and Job roundtrip passed.');

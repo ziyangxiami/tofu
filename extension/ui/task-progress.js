@@ -46,13 +46,15 @@ export default class TaskProgressList {
                 const element = document.createElement('tr');
                 element.innerHTML = '<td class="task-name"></td><td><div class="task-progress">' +
                     '<progress class="progress is-info" value="0" max="1"></progress>' +
-                    '<span class="task-progress-text"></span></div><p class="task-error help has-text-danger" hidden></p></td>';
+                    '<span class="task-progress-text"></span></div><p class="task-error help has-text-danger" hidden></p>' +
+                    '<p class="task-warning help" hidden></p></td>';
                 row = {
                     element,
                     name: element.querySelector('.task-name'),
                     bar: element.querySelector('progress'),
                     text: element.querySelector('.task-progress-text'),
                     error: element.querySelector('.task-error'),
+                    warning: element.querySelector('.task-warning'),
                 };
                 this.rows.push(row);
                 this.element.appendChild(element);
@@ -65,13 +67,16 @@ export default class TaskProgressList {
                 (task.taskType ? task.taskType === job._currentTask.taskType : name === job._currentTask.name)));
             const progress = formatTaskProgress(task, completed);
             const failure = job.failedTasks?.find(item => item.task === name || item.task === task.taskType);
-            const state = failure ? '失败' : completed ? '完成' : job.cancelled ? '已取消' : current ? '处理中' : job.finishedAt ? '未执行' : '待处理';
+            const warning = !failure && completed && task.warning ? String(task.warning) : '';
+            const state = failure ? '失败' : completed ? (warning ? '完成（有跳过）' : '完成') : job.cancelled ? '已取消' : current ? '处理中' : job.finishedAt ? '未执行' : '待处理';
             if (failure) { progress.text = '失败 · ' + progress.text; progress.description = failure.error; }
+            else if (warning) { progress.description = warning; }
             row.element.classList.toggle('has-text-danger', !!failure);
             row.bar.classList.toggle('is-danger', !!failure);
             row.bar.classList.toggle('is-info', !failure);
-            row.element.title = failure?.error || state;
+            row.element.title = failure?.error || warning || state;
             row.error.hidden = !failure; row.error.textContent = failure?.error || '';
+            row.warning.hidden = !warning; row.warning.textContent = warning;
             row.element.classList.toggle('is-selected', current);
             if (row.name.textContent !== `${name} · ${state}`) row.name.textContent = `${name} · ${state}`;
             if (row.text.textContent !== progress.text) row.text.textContent = progress.text;

@@ -74,11 +74,12 @@
 </head>
 
 <body class="settings-page">
-    <nav class="navbar">
+    <a class="skip-link" href="#main-content">跳至主要内容</a>
+    <nav class="navbar" aria-label="主导航">
         <div class="container">
             <div class="navbar-brand">
-                <a class="navbar-item" href="backup.html" aria-label="豆伴备份首页">
-                    <img src="images/icon-48x48.png" alt=""><span class="brand-name">豆伴</span><span class="brand-note">我的豆瓣档案</span>
+                <a class="navbar-item" href="backup.html">
+                    <img src="images/icon-48x48.png" alt=""><span class="brand-name">豆伴</span> <span class="brand-note">我的豆瓣档案</span>
                 </a>
                 <button type="button" class="navbar-burger" aria-label="展开导航" aria-expanded="false">
                     <span aria-hidden="true"></span>
@@ -104,16 +105,17 @@
     </nav>
     <script src="./ui/navbar.js"></script>
 
-    <section class="section">
+    <main id="main-content" tabindex="-1">
+        <section class="section">
         <header class="container page-heading"><div><p class="eyebrow">WORKSPACE</p><h1>让每次备份，都有条不紊。</h1><p class="description">查看任务进度、管理账号，调整适合自己的备份节奏。</p></div><div class="heading-aside"><a class="button is-link" href="backup.html#new-task">＋ 新建备份</a></div></header>
         <div class="container">
             <div class="tabs is-centered is-boxed">
                 <ul>
-                    <li class="page-tab-link is-active" data-tab="general"><a href="#general">备份设置</a></li>
-                    <li class="page-tab-link" data-tab="account"><a href="#account">登录账号</a></li>
-                    <li class="page-tab-link" data-tab="service"><a href="#service">任务中心</a></li>
-                    <li class="page-tab-link" data-tab="help"><a href="#help">帮助</a></li>
-                    <li class="page-tab-link" data-tab="about"><a href="#about">关于</a></li>
+                    <li class="page-tab-link is-active" role="presentation" data-tab="general"><a href="#general">备份设置</a></li>
+                    <li class="page-tab-link" role="presentation" data-tab="account"><a href="#account">登录账号</a></li>
+                    <li class="page-tab-link" role="presentation" data-tab="service"><a href="#service">任务中心</a></li>
+                    <li class="page-tab-link" role="presentation" data-tab="help"><a href="#help">帮助</a></li>
+                    <li class="page-tab-link" role="presentation" data-tab="about"><a href="#about">关于</a></li>
                 </ul>
             </div>
         </div>
@@ -334,7 +336,8 @@
                 <p>使用前请仔细阅读我们的 <a href="https://blog.doufen.org/privacy-policy/" target="_blank" rel="noopener noreferrer">隐私权政策</a>。</p>
             </div>
         </div>
-    </section>
+        </section>
+    </main>
     <script type="module" src="options.js"></script>
 </body>
 
