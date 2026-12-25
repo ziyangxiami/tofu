@@ -16,11 +16,29 @@ export default class Doulist extends Task {
         return Number.isSafeInteger(id) && id > 0 ? id : null;
     }
 
+    resolveDoulistId(doulist) {
+        const directId = this.numericId(doulist?.id) ?? this.numericId(doulist?.doulist_id);
+        if (directId !== null) return {id: directId, source: 'id'};
+        for (const candidate of [doulist?.url, doulist?.sharing_url]) {
+            let url;
+            try { url = new URL(candidate); } catch (_) { continue; }
+            if (['https:', 'http:'].includes(url.protocol) &&
+                ['www.douban.com', 'douban.com', 'm.douban.com'].includes(url.hostname)) {
+                const match = url.pathname.match(/^\/doulist\/(\d+)\/?$/);
+                const id = match ? this.numericId(match[1]) : null;
+                if (id !== null) return {id, source: 'url'};
+            }
+        }
+        if (typeof doulist?.uri === 'string') {
+            const uriMatch = doulist.uri.match(/^douban:\/\/douban\.com\/doulist\/(\d+)\/?(?:[?#].*)?$/);
+            const id = uriMatch ? this.numericId(uriMatch[1]) : null;
+            if (id !== null) return {id, source: 'url'};
+        }
+        return null;
+    }
+
     doulistId(doulist) {
-        const urlId = String(doulist?.url || '').match(/\/doulist\/(\d+)(?:[/?#]|$)/)?.[1];
-        return this.numericId(doulist?.id) ??
-            this.numericId(doulist?.doulist_id) ??
-            this.numericId(urlId);
+        return this.resolveDoulistId(doulist)?.id ?? null;
     }
 
     compareDoulist(l, r) {
@@ -84,6 +102,7 @@ export default class Doulist extends Task {
 
     async run() {
         let version = this.jobId;
+        this.warning = null;
         this.missingTags = 0;
         let invalidListIds = 0;
         let invalidItemIds = 0;
@@ -115,17 +134,24 @@ export default class Doulist extends Task {
                 let typeIndex = 0;
                 for (let doulist of json.doulists) {
                     typeIndex++;
-                    let doulistId = this.doulistId(doulist);
+                    let resolved = this.resolveDoulistId(doulist);
+                    let doulistId = resolved?.id ?? null;
                     if (doulistId === null) {
                         invalidListIds++;
                         const typeLabel = type === 'owned' ? '自建豆列' : '关注豆列';
                         const listTitle = String(doulist?.title || '').trim() || '未知标题';
-                        const listUrl = String(doulist?.url || '').trim() || '无链接';
+                        const listUrl = String(doulist?.url || doulist?.sharing_url || doulist?.uri || '').trim() || '无链接';
                         this.logger?.warning(`${typeLabel}第 ${start + typeIndex} 个「${listTitle}」（${listUrl}）缺少有效 ID，已跳过。`);
                         await recordDiagnostic(this.diagnosticRunId, 'doulist.invalid_id', {
                             task: 'Doulist', listType: type, count: 1,
+                            idType: doulist?.id == null ? 'missing' : typeof doulist.id,
                         });
                         continue;
+                    }
+                    if (resolved.source === 'url') {
+                        await recordDiagnostic(this.diagnosticRunId, 'doulist.id_recovered', {
+                            task: 'Doulist', listType: type, count: 1,
+                        });
                     }
                     let doulistRow = await this.storage.doulist.get(doulistId);
                     if (doulistRow) {
@@ -148,9 +174,20 @@ export default class Doulist extends Task {
                     let doulistTotalPage = 1;
                     let doulistSavedItems = 0;
                     let doulistInvalidItems = 0;
+                    let doulistPageBase = `https://www.douban.com/doulist/${doulistId}/`;
+                    try {
+                        let parsed = new URL(doulist?.url);
+                        if (['https:', 'http:'].includes(parsed.protocol) &&
+                            ['www.douban.com', 'douban.com'].includes(parsed.hostname) &&
+                            (parsed.pathname === `/doulist/${doulistId}/` || parsed.pathname === `/doulist/${doulistId}`)) {
+                            doulistPageBase = doulist.url;
+                        }
+                    } catch (_) {}
                     for (let i = 0; i < doulistTotalPage; i ++) {
                         let fetch = await this.fetch
-                        let response = await fetch(doulist.url + '?start=' + i * DOULIST_PAGE_SIZE);
+                        let pageURL = new URL(doulistPageBase);
+                        pageURL.searchParams.set('start', i * DOULIST_PAGE_SIZE);
+                        let response = await fetch(pageURL.toString());
                         if (response.status != 200) {
                             throw new TaskError('豆瓣服务器返回错误');
                         }
@@ -273,7 +310,8 @@ export default class Doulist extends Task {
         }
         await this.storage.table('version').put({table: 'doulist', version: version, updated: Date.now()});
         if (invalidListIds > 0 || invalidItemIds > 0) {
-            this.logger?.warning(`部分豆列或条目缺少有效 ID（跳过 ${invalidListIds} 个无效豆列、${invalidItemIds} 条无效条目），已保存 ${savedLists} 个有效豆列。`);
+            this.warning = `部分豆列或条目缺少有效 ID（跳过 ${invalidListIds} 个无效豆列、${invalidItemIds} 条无效条目），已保存 ${savedLists} 个有效豆列。`;
+            this.logger?.warning(this.warning);
             this.completion = savedLists;
         } else {
             this.complete();

@@ -199,6 +199,50 @@ assert.deepEqual(savedDoulists.map(row => row.id), [22]);
 assert.equal(recoveredDoulist.completion, 1);
 assert.equal(doulistVersions.at(-1)?.version, 6);
 assert(doulistWarnings.some(msg => msg.includes('missing ID') && msg.includes('https://www.douban.com/other/')));
+assert.match(recoveredDoulist.warning, /跳过 1 个无效豆列/);
+
+const recoveredFromAltIds = [];
+const fetchedDoulistUrls = [];
+const altIdDoulist = new Doulist();
+Object.assign(altIdDoulist, {
+    jobId: 62, diagnosticRunId: 'run-alt-id-doulist',
+    targetUser: {id: 1, owned_doulist_count: 0, following_doulist_count: 4},
+    session: doulist.session,
+    logger: {debug() {}, warning() {}, error() {}},
+    storage: {
+        table: () => ({put: async () => {}}),
+        doulist: {
+            get: async id => { assert(Number.isSafeInteger(id)); return null; },
+            put: async row => recoveredFromAltIds.push(row),
+        },
+        doulistItem: doulist.storage.doulistItem,
+    },
+    parseHTML: doulist.parseHTML,
+    fetch: async url => {
+        if (url.includes('owned_doulists')) {
+            return {status: 200, json: async () => ({total: 0, doulists: []})};
+        }
+        if (url.includes('following_doulists')) {
+            return {status: 200, json: async () => ({total: 4, doulists: [
+                {title: 'from sharing_url', desc: '', url: 'https://m.douban.com/doulist/33/', sharing_url: 'https://m.douban.com/doulist/33/?dt_dapp=1'},
+                {title: 'from uri', desc: '', uri: 'douban://douban.com/doulist/44?from=app'},
+                {id: 'subject_collection_1', title: 'evil host', desc: '', sharing_url: 'https://evil.example/doulist/99/'},
+                {title: 'deleted list', desc: '', uri: 'douban://douban.com/subject_collection/movie_top250'},
+            ]})};
+        }
+        fetchedDoulistUrls.push(url);
+        return {status: 200, text: async () => '<html></html>'};
+    },
+});
+await altIdDoulist.run();
+assert.deepEqual(recoveredFromAltIds.map(row => row.id), [33, 44]);
+assert.deepEqual(fetchedDoulistUrls, [
+    'https://www.douban.com/doulist/33/?start=0',
+    'https://www.douban.com/doulist/44/?start=0',
+]);
+assert.equal(altIdDoulist.completion, 2);
+assert.equal(altIdDoulist.total, 4);
+assert.match(altIdDoulist.warning, /跳过 2 个无效豆列、0 条无效条目.*已保存 2 个有效豆列/);
 
 const allInvalidDoulist = new Doulist();
 Object.assign(allInvalidDoulist, {
@@ -338,7 +382,9 @@ assert(report.entries.some(entry => entry.event === 'doulist.api' && entry.listT
 assert(report.entries.some(entry => entry.event === 'annotation.fallback' && entry.count === 1));
 assert(report.entries.some(entry => entry.event === 'annotation.fallback' && entry.count === 0));
 assert(report.entries.some(entry => entry.event === 'doulist.api' && entry.reason === 'invalid_response'));
-assert(report.entries.some(entry => entry.event === 'doulist.invalid_id' && entry.listType === 'following'));
+assert(report.entries.some(entry => entry.event === 'doulist.invalid_id' && entry.listType === 'following' && entry.idType === 'missing'));
+assert(report.entries.some(entry => entry.event === 'doulist.invalid_id' && entry.listType === 'following' && entry.idType === 'string'));
+assert(report.entries.some(entry => entry.event === 'doulist.id_recovered' && entry.listType === 'following' && entry.count === 1));
 assert(report.entries.some(entry => entry.event === 'annotation.page' && entry.pages === 1));
 assert(report.entries.some(entry => entry.event === 'task.skipped' && entry.task === 'Annotation'));
 assert(report.entries.some(entry => entry.errorType === 'DataError'));
