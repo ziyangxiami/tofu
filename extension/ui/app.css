@@ -860,6 +860,11 @@ input[type=checkbox] {
     margin-top:7px;
     white-space:pre-wrap;
 }
+.task-warning {
+    margin-top:7px;
+    white-space:pre-wrap;
+    color:#8a5a00;
+}
 .interest .subject-url,.review .subject-url {
     display:block;
     margin-bottom:6px;
