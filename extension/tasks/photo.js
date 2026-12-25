@@ -7,6 +7,8 @@ import {recordDiagnostic} from '../services/diagnostics.js';
 
 const PAGE_SIZE = 50;
 const URL_PHOTOS = 'https://m.douban.com/rexxar/api/v2/user/{uid}/photo_albums?start={start}&count=50&ck={ck}&for_mobile=1';
+const DOUBAN_HOSTS = ['www.douban.com', 'douban.com', 'm.douban.com'];
+const SYSTEM_ALBUM_IDS = new Set(['default', 'status', 'broadcast']);
 
 
 export default class Photo extends Task {
@@ -20,7 +22,7 @@ export default class Photo extends Task {
                 let url;
                 try { url = new URL(candidate); } catch (_) { continue; }
                 if (['https:', 'http:'].includes(url.protocol) &&
-                    ['www.douban.com', 'douban.com', 'm.douban.com'].includes(url.hostname)) {
+                    DOUBAN_HOSTS.includes(url.hostname)) {
                     const match = url.pathname.match(/^\/(?:photos\/album|photo_album)\/(\d+)\/?$/);
                     if (match) return {id: numericId(match[1], '相册'), source: 'url'};
                 }
@@ -31,6 +33,40 @@ export default class Photo extends Task {
             }
             throw new TaskError('相册缺少有效 ID，且无法从相册网址恢复，已保留旧备份');
         }
+    }
+
+    isSystemAlbum(album) {
+        if (!album || typeof album !== 'object') return false;
+        if (typeof album.id !== 'string') return false;
+        const rawId = album.id.trim();
+        if (!rawId || /^\d+$/.test(rawId)) return false;
+
+        let hasUserPhotosUrl = false;
+        for (const candidate of [album.url, album.sharing_url]) {
+            if (candidate == null || candidate === '') continue;
+            if (typeof candidate !== 'string') return false;
+            const trimmed = candidate.trim();
+            if (!trimmed) continue;
+            let url;
+            try { url = new URL(trimmed); } catch (_) { return false; }
+            if (!['https:', 'http:'].includes(url.protocol) || !DOUBAN_HOSTS.includes(url.hostname)) {
+                return false;
+            }
+            if (/^\/(?:photos\/album|photo_album)(?:\/|$)/.test(url.pathname)) {
+                return false;
+            }
+            if (/^\/(?:people\/[^/]+\/photos|mine\/photos)\/?$/.test(url.pathname)) {
+                hasUserPhotosUrl = true;
+            }
+        }
+        if (typeof album.uri === 'string' &&
+            /^douban:\/\/douban\.com\/(?:photos\/album|photo_album)(?:\/|$)/i.test(album.uri.trim())) {
+            return false;
+        }
+
+        return album.is_default === true ||
+            SYSTEM_ALBUM_IDS.has(rawId.toLowerCase()) ||
+            hasUserPhotosUrl;
     }
 
     compareAlbum(l, r) {
@@ -63,6 +99,7 @@ export default class Photo extends Task {
         let total = null;
         const albumIds = new Set();
         let invalidAlbumIds = 0;
+        let skippedSystemAlbums = 0;
         let savedAlbums = 0;
         for (let start = 0, page = 1; total === null || start < total; page++) {
             let fetch = await this.fetch
@@ -80,7 +117,11 @@ export default class Photo extends Task {
                 try {
                     resolved = this.resolveAlbumId(album);
                 } catch (error) {
-                    invalidAlbumIds++;
+                    if (this.isSystemAlbum(album)) {
+                        skippedSystemAlbums++;
+                    } else {
+                        invalidAlbumIds++;
+                    }
                     const albumTitle = String(album?.title || '').trim() || '未知相册';
                     const albumUrl = String(album?.url || '').trim() || '无链接';
                     this.logger?.warning?.(`第 ${start + pageIndex} 个相册「${albumTitle}」（${albumUrl}）缺少有效 ID，已跳过。`);
@@ -199,8 +240,9 @@ export default class Photo extends Task {
             throw new TaskError('相册缺少有效 ID，且无法从相册网址恢复，已保留旧备份');
         }
         await this.storage.table('version').put({table: 'photo', version: version, updated: Date.now()});
-        if (invalidAlbumIds > 0) {
-            this.logger?.warning?.(`部分相册缺少有效 ID（跳过 ${invalidAlbumIds} 个特殊或无效相册），已保存 ${savedAlbums} 个有效相册。`);
+        const skippedAlbums = invalidAlbumIds + skippedSystemAlbums;
+        if (skippedAlbums > 0) {
+            this.logger?.warning?.(`部分相册缺少有效 ID（跳过 ${skippedAlbums} 个特殊或无效相册），已保存 ${savedAlbums} 个有效相册。`);
             this.completion = savedAlbums;
         }
         this.total = this.completion;
