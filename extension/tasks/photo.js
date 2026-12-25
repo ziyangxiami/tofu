@@ -78,6 +78,7 @@ export default class Photo extends Task {
         let parsedUrl = validateHttpsUrl(url, {
             allowedHosts: ['www.douban.com', 'douban.com'],
             label: '照片详情地址',
+            upgradeHttp: true,
         });
         let fetch = await this.fetch
         let response = await fetch(parsedUrl.href);
@@ -88,6 +89,7 @@ export default class Photo extends Task {
             throw new TaskError('豆瓣服务器返回错误');
         }
         let html = this.parseHTML(await response.text());
+        assertNotChallengePage(html, '照片详情页面', response.url);
         let photo = html.querySelector('.mainphoto>img');
         return photo ? (photo.getAttribute('src') || false) : false;
     }
@@ -112,6 +114,7 @@ export default class Photo extends Task {
             if (response.status != 200) {
                 throw new TaskError('豆瓣服务器返回错误');
             }
+            assertNotChallengePage(null, '相册接口', response.url);
             let json = await response.json();
             total = this.total = validatePage(json, 'photo_albums', start);
             const step = pageStep(json, start, PAGE_SIZE, total);
@@ -169,6 +172,7 @@ export default class Photo extends Task {
                         let parsed = validateHttpsUrl(album.url, {
                             allowedHosts: ['www.douban.com', 'douban.com'],
                             label: '相册页面地址',
+                            upgradeHttp: true,
                         });
                         albumPageBase = parsed.href;
                     } catch (_) {}
@@ -196,6 +200,7 @@ export default class Photo extends Task {
                                 baseUrl: pageURL.toString(),
                                 allowedHosts: ['www.douban.com'],
                                 label: '照片详情地址',
+                                upgradeHttp: true,
                             });
                         } catch (_) {
                             continue;

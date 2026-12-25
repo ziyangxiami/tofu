@@ -175,6 +175,7 @@ for (const [resource, init] of [
         fetchCalls.push({
             url: typeof resource === 'string' ? resource : resource.url,
             credentials: init?.credentials,
+            redirect: init?.redirect,
         });
         return {status: 200};
     };
@@ -189,6 +190,10 @@ for (const [resource, init] of [
         'javascript:alert(1)',
         'file:///etc/passwd',
         new Request('http://www.douban.com/photos/album/101/'),
+        new URL('http://www.douban.com/photos/album/101/'),
+        new URL('https://example.invalid/note/1/'),
+        'https://accounts.douban.com/passport/login',
+        'https://sec.douban.com/a',
     ]) {
         await assert.rejects(() => safeFetch(blocked, {}, true, 2), err => err.name === 'TaskError');
     }
@@ -197,18 +202,85 @@ for (const [resource, init] of [
 
     await safeFetch('https://douban.com/people/alice/', {}, true, 0);
     await safeFetch('https://www.douban.com/note/10/', {}, true, 0);
+    await safeFetch(new URL('https://www.douban.com/note/11/'), {}, true, 0);
     await safeFetch('https://m.douban.com/rexxar/api/v2/user/1/notes', {}, true, 0);
     await safeFetch('https://img1.doubanio.com/view/photo/l/public/p1.jpg', {credentials: 'include'}, true, 0);
     await safeFetch('https://doubanio.com/view/photo/l/public/p2.jpg', {}, true, 0);
     await safeFetch('https://api.cloudinary.com/v1_1/demo/image/upload', {method: 'POST', credentials: 'include'}, true, 0);
     assert.deepEqual(fetchCalls, [
-        {url: 'https://douban.com/people/alice/', credentials: 'include'},
-        {url: 'https://www.douban.com/note/10/', credentials: 'include'},
-        {url: 'https://m.douban.com/rexxar/api/v2/user/1/notes', credentials: 'include'},
-        {url: 'https://img1.doubanio.com/view/photo/l/public/p1.jpg', credentials: 'omit'},
-        {url: 'https://doubanio.com/view/photo/l/public/p2.jpg', credentials: 'omit'},
-        {url: 'https://api.cloudinary.com/v1_1/demo/image/upload', credentials: 'omit'},
+        {url: 'https://douban.com/people/alice/', credentials: 'include', redirect: 'manual'},
+        {url: 'https://www.douban.com/note/10/', credentials: 'include', redirect: 'manual'},
+        {url: 'https://www.douban.com/note/11/', credentials: 'include', redirect: 'manual'},
+        {url: 'https://m.douban.com/rexxar/api/v2/user/1/notes', credentials: 'include', redirect: 'manual'},
+        {url: 'https://img1.doubanio.com/view/photo/l/public/p1.jpg', credentials: 'omit', redirect: 'manual'},
+        {url: 'https://doubanio.com/view/photo/l/public/p2.jpg', credentials: 'omit', redirect: 'manual'},
+        {url: 'https://api.cloudinary.com/v1_1/demo/image/upload', credentials: 'omit', redirect: 'manual'},
     ]);
+
+    // Redirect targets and response.url must be validated on every hop without retrying TaskError.
+    for (const [location, expectedStatus] of [
+        ['http://www.douban.com/downgrade', undefined],
+        ['https://evil.com/steal', undefined],
+        ['https://accounts.douban.com/passport/login', 401],
+        ['https://sec.douban.com/a', 429],
+    ]) {
+        const hopUrls = [];
+        context.fetch = async (resource, init) => {
+            hopUrls.push({url: typeof resource === 'string' ? resource : resource.url, redirect: init?.redirect});
+            return {status: 302, headers: {get: name => name.toLowerCase() === 'location' ? location : null}};
+        };
+        await assert.rejects(
+            () => safeFetch('https://www.douban.com/note/10/', {}, true, 2),
+            err => err.name === 'TaskError' && (expectedStatus === undefined || err.httpStatus === expectedStatus)
+        );
+        assert.equal(hopUrls.length, 1, `blocked redirect to ${location} must not follow or retry`);
+        assert.equal(hopUrls[0].redirect, 'manual');
+    }
+
+    // Opaque redirect fails closed.
+    context.fetch = async () => ({status: 0, type: 'opaqueredirect'});
+    await assert.rejects(() => safeFetch('https://www.douban.com/note/10/', {}, true, 2), err => err.name === 'TaskError');
+
+    // Valid allowlisted HTTPS redirect follows hop-by-hop and recomputes credentials per host.
+    {
+        const hopCalls = [];
+        context.fetch = async (resource, init) => {
+            const url = typeof resource === 'string' ? resource : resource.url;
+            hopCalls.push({url, credentials: init?.credentials, redirect: init?.redirect});
+            if (url === 'https://www.douban.com/photo/1') {
+                return {status: 302, headers: {get: name => name.toLowerCase() === 'location' ? 'https://img1.doubanio.com/view/photo/l/1.jpg' : null}};
+            }
+            return {status: 200, url};
+        };
+        const res = await safeFetch('https://www.douban.com/photo/1', {credentials: 'include'}, true, 0);
+        assert.equal(res.status, 200);
+        assert.deepEqual(hopCalls, [
+            {url: 'https://www.douban.com/photo/1', credentials: 'include', redirect: 'manual'},
+            {url: 'https://img1.doubanio.com/view/photo/l/1.jpg', credentials: 'omit', redirect: 'manual'},
+        ]);
+    }
+
+    // Excessive redirects (>5 hops) fail closed.
+    {
+        let hopCount = 0;
+        context.fetch = async () => {
+            hopCount++;
+            return {status: 302, headers: {get: () => `https://www.douban.com/loop/${hopCount}`}};
+        };
+        await assert.rejects(() => safeFetch('https://www.douban.com/loop/0', {}, true, 0), err => err.name === 'TaskError');
+        assert.equal(hopCount, 6);
+    }
+
+    // Non-3xx responses with disallowed response.url also fail closed.
+    for (const badResponseUrl of [
+        'http://www.douban.com/note/10/',
+        'https://evil.com/note/10/',
+        'https://accounts.douban.com/passport/login',
+        'https://sec.douban.com/a',
+    ]) {
+        context.fetch = async () => ({status: 200, url: badResponseUrl});
+        await assert.rejects(() => safeFetch('https://www.douban.com/note/10/', {}, true, 0), err => err.name === 'TaskError');
+    }
 }
 
 

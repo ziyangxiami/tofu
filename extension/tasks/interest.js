@@ -328,6 +328,7 @@ export default class Interest extends Task {
                 baseUrl: nextURL,
                 allowedHosts: DOUBAN_ALLOWED_HOSTS,
                 label: '播客分页地址',
+                upgradeHttp: true,
             }).href : null;
         }
         return expectedTotal === 0 || seenSubjects.size > 0;
@@ -431,6 +432,7 @@ export default class Interest extends Task {
                 baseUrl: nextURL,
                 allowedHosts: DOUBAN_ALLOWED_HOSTS,
                 label: '播客订阅分页地址',
+                upgradeHttp: true,
             }).href : null;
         }
         await recordDiagnostic(this.diagnosticRunId, 'interest.segment', {

@@ -36,6 +36,7 @@ export default class Status extends Task {
         if (response.status !== 200) {
             throw new TaskError('豆瓣服务器返回错误');
         }
+        assertNotChallengePage(null, '广播正文接口', response.url);
         const status = await response.json();
         if (!status || status.code || String(status.id) !== String(id)) {
             throw new TaskError('广播正文接口返回无效数据');
@@ -257,6 +258,7 @@ export default class Status extends Task {
                 if (response.status !== 200) {
                     throw new TaskError('豆瓣服务器返回错误');
                 }
+                assertNotChallengePage(null, '广播接口', response.url);
                 let json = await response.json();
                 if (!json || json.code || !Array.isArray(json.items)) {
                     throw new TaskError('广播接口响应格式错误');

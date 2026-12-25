@@ -23,6 +23,12 @@ const chrome = {
     },
     declarativeNetRequest: {updateDynamicRules: async rules => {
         assert(rules.addRules.length && rules.removeRuleIds.length);
+        for (const rule of rules.addRules) {
+            assert(typeof rule.condition?.urlFilter === 'string' && rule.condition.urlFilter.startsWith('|https://'),
+                `DNR rule ${rule.id} must be pinned to |https://`);
+            assert(Array.isArray(rule.condition?.requestDomains) && rule.condition.requestDomains.length > 0,
+                `DNR rule ${rule.id} must declare requestDomains`);
+        }
         ruleUpdates++;
     }},
 };
@@ -57,4 +63,11 @@ port.onMessage.listeners[0]({type: 'syscall', method: 'status', isProperty: true
 await new Promise(resolve => setImmediate(resolve));
 assert.equal(replies[0].return, 1);
 assert.equal(errors.length, 0);
+const manifest = JSON.parse(readFileSync(resolve(root, 'manifest.json'), 'utf8'));
+for (const pattern of [
+    ...(manifest.host_permissions || []),
+    ...(manifest.content_scripts || []).flatMap(cs => cs.matches || []),
+]) {
+    assert(!pattern.startsWith('http://'), `manifest.json must not contain plaintext HTTP pattern: ${pattern}`);
+}
 console.log(`background smoke: ${modules.size} real modules initialized; install rules and UI RPC passed`);

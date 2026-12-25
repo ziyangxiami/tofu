@@ -1255,20 +1255,32 @@ await check('security: Photo never fetches plaintext album URL or unanchored cro
     assert.equal((await db.photo.get(203)).photo.raw, 'https://img1.doubanio.com/l/2.jpg');
 
     const directCalls = [];
-    const direct = await setup('photo', async url => { directCalls.push(url); return html(''); });
-    await assert.rejects(() => direct.task.fetchPhotoDetail('http://www.douban.com/photos/photo/202/'), err => err.name === 'TaskError');
+    const direct = await setup('photo', async url => {
+        directCalls.push(url);
+        return html('<div class="mainphoto"><img src="https://img1.doubanio.com/l/202.jpg"></div>');
+    });
+    const upgradedPhoto = await direct.task.fetchPhotoDetail('http://www.douban.com/photos/photo/202/');
+    assert.equal(upgradedPhoto, 'https://img1.doubanio.com/l/202.jpg');
+    assert.deepEqual(directCalls, ['https://www.douban.com/photos/photo/202/']);
     await assert.rejects(() => direct.task.fetchPhotoDetail('https://example.invalid/photos/photo/202/'), err => err.name === 'TaskError');
-    assert.equal(directCalls.length, 0);
+    await assert.rejects(() => direct.task.fetchPhotoDetail('http://example.invalid/photos/photo/202/'), err => err.name === 'TaskError');
+    assert.equal(directCalls.length, 1);
 });
 
-await check('security: Note rejects cross-origin note.url, skips untrusted scraped href, and rejects cross-origin pagination', async () => {
+await check('security: Note rejects cross-origin note.url, upgrades legacy Douban http://, skips untrusted scraped href, and rejects cross-origin pagination', async () => {
     const parser = await load('services/html_parser.js');
     const parse = parser.namespace.default;
     const directCalls = [];
-    const direct = await setup('note', async url => { directCalls.push(url); return html(''); });
+    const direct = await setup('note', async url => {
+        directCalls.push(url);
+        return html('<div id="link-report"><div class="note">Upgraded note</div></div>');
+    });
     await assert.rejects(() => direct.task.fetchNote('https://example.invalid/note/304/'), err => err.name === 'TaskError');
-    await assert.rejects(() => direct.task.fetchNote('http://www.douban.com/note/304/'), err => err.name === 'TaskError');
+    await assert.rejects(() => direct.task.fetchNote('http://example.invalid/note/304/'), err => err.name === 'TaskError');
     assert.equal(directCalls.length, 0);
+    const upgradedNote = await direct.task.fetchNote('http://www.douban.com/note/304/');
+    assert.equal(upgradedNote, 'Upgraded note');
+    assert.deepEqual(directCalls, ['https://www.douban.com/note/304/']);
 
     const webCalls = [];
     const web = await setup('note', async url => {
@@ -1277,29 +1289,49 @@ await check('security: Note rejects cross-origin note.url, skips untrusted scrap
             return html(`
                 <div class="note-list">
                     <div class="note-container"><div class="note-title"><a href="https://example.invalid/note/304/">Evil</a></div></div>
-                    <div class="note-container"><div class="note-title"><a href="https://www.douban.com/note/305/">Good</a></div></div>
+                    <div class="note-container"><div class="note-title"><a href="http://www.douban.com/note/305/">Legacy Good</a></div></div>
                 </div>
-                <div class="paginator"><span class="next"><a href="https://example.invalid/notes-page-2">后页</a></span></div>
+                <div class="paginator"><span class="next"><a href="http://www.douban.com/people/alice/notes?start=10">后页</a></span></div>
             `);
         }
         if (url === 'https://www.douban.com/note/305/') {
             return html('<div id="link-report"><div class="note">Safe body</div></div>');
+        }
+        if (url === 'https://www.douban.com/people/alice/notes?start=10') {
+            return html(`
+                <div class="note-list">
+                    <div class="note-container"><div class="note-title"><a href="https://www.douban.com/note/306/">Page 2</a></div></div>
+                </div>
+                <div class="paginator"><span class="next"><a href="https://example.invalid/notes-page-3">后页</a></span></div>
+            `);
+        }
+        if (url === 'https://www.douban.com/note/306/') {
+            return html('<div id="link-report"><div class="note">Page 2 body</div></div>');
         }
         throw new Error(`unexpected fetch: ${url}`);
     }, storage(), {id: 1, uid: 'alice'});
     web.task.parseHTML = parse;
     await assert.rejects(() => web.task.crawlWebNotes(2, new Set(), {fullCrawl: true}), err => err.name === 'TaskError');
     assert(!webCalls.some(u => u.includes('example.invalid')), 'cross-origin note href or pagination must never reach fetch');
+    assert(!webCalls.some(u => u.startsWith('http://')), 'legacy Douban http:// links must be upgraded to https:// before fetch');
+    assert(webCalls.includes('https://www.douban.com/note/305/'));
+    assert(webCalls.includes('https://www.douban.com/people/alice/notes?start=10'));
 });
 
-await check('security: Annotation rejects cross-origin item URLs and pagination in crawlWebpage and supplementWebTopicAnnotations', async () => {
+await check('security: Annotation rejects cross-origin item URLs/pagination and safely upgrades legacy Douban http:// URLs', async () => {
     const parser = await load('services/html_parser.js');
     const parse = parser.namespace.default;
     const directCalls = [];
-    const direct = await setup('annotation', async url => { directCalls.push(url); return html(''); });
+    const direct = await setup('annotation', async url => {
+        directCalls.push(url);
+        return html('<div id="link-report">Upgraded annotation</div>');
+    });
     await assert.rejects(() => direct.task.fetchAnnotation('https://example.invalid/annotation/404/'), err => err.name === 'TaskError');
-    await assert.rejects(() => direct.task.fetchWebAnnotation('http://book.douban.com/annotation/404/'), err => err.name === 'TaskError');
+    await assert.rejects(() => direct.task.fetchWebAnnotation('http://example.invalid/annotation/404/'), err => err.name === 'TaskError');
     assert.equal(directCalls.length, 0);
+    const upgradedAnn = await direct.task.fetchWebAnnotation('http://book.douban.com/annotation/404/');
+    assert.equal(upgradedAnn.fulltext, 'Upgraded annotation');
+    assert.deepEqual(directCalls, ['https://book.douban.com/annotation/404/']);
 
     const crawlCalls = [];
     const crawl = await setup('annotation', async url => {
@@ -1328,7 +1360,7 @@ await check('security: Annotation rejects cross-origin item URLs and pagination 
                     <div class="annotations-context"><h3><a href="https://book.douban.com/subject/1/annotation/1/">Book</a></h3></div>
                     <ul class="rnotes">
                         <li class="item"><h5><a href="https://example.invalid/topic/405/">Evil Topic</a></h5></li>
-                        <li class="item"><h5><a href="https://www.douban.com/topic/406/">Good Topic</a></h5></li>
+                        <li class="item"><h5><a href="http://www.douban.com/topic/406/">Good Topic</a></h5></li>
                     </ul>
                 </div>
                 <div class="paginator"><span class="next"><a href="https://example.invalid/supp-page-2">后页</a></span></div>
@@ -1342,9 +1374,12 @@ await check('security: Annotation rejects cross-origin item URLs and pagination 
     supp.task.parseHTML = parse;
     await assert.rejects(() => supp.task.supplementWebTopicAnnotations(2, new Set()), err => err.name === 'TaskError');
     assert(!suppCalls.some(u => u.includes('example.invalid')));
+    assert(!suppCalls.some(u => u.startsWith('http://')));
 });
 
-await check('security: Doulist and Review reject cross-origin or plaintext API URLs before fetch', async () => {
+await check('security: Doulist and Review reject cross-origin URLs and safely upgrade legacy Douban http:// URLs', async () => {
+    const parser = await load('services/html_parser.js');
+    const parse = parser.namespace.default;
     const doulistCalls = [];
     const dl = await setup('doulist', async url => {
         doulistCalls.push(url);
@@ -1356,6 +1391,25 @@ await check('security: Doulist and Review reject cross-origin or plaintext API U
     await assert.rejects(() => dl.task.run(), err => err.name === 'TaskError');
     assert(!doulistCalls.some(u => u.includes('example.invalid')));
 
+    const legacyDlCalls = [];
+    const legacyDl = await setup('doulist', async url => {
+        legacyDlCalls.push(url);
+        if (url.includes('/owned_doulists')) {
+            return json({total: 1, doulists: [{id: '506', title: 'Legacy', url: 'http://www.douban.com/doulist/506/'}]});
+        }
+        if (url.includes('/following_doulists')) {
+            return json({total: 0, doulists: []});
+        }
+        if (url === 'https://www.douban.com/doulist/506/?start=0') {
+            return html('<div class="doulist-list"></div>');
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+    });
+    legacyDl.task.parseHTML = parse;
+    await legacyDl.task.run();
+    assert(!legacyDlCalls.some(u => u.startsWith('http://')));
+    assert(legacyDlCalls.includes('https://www.douban.com/doulist/506/?start=0'));
+
     const reviewCalls = [];
     const rev = await setup('review', async url => {
         reviewCalls.push(url);
@@ -1366,6 +1420,60 @@ await check('security: Doulist and Review reject cross-origin or plaintext API U
     });
     await assert.rejects(() => rev.task.run(), err => err.name === 'TaskError');
     assert(!reviewCalls.some(u => u.includes('example.invalid')));
+
+    const legacyRevCalls = [];
+    const legacyRev = await setup('review', async url => {
+        legacyRevCalls.push(url);
+        return html('<div class="review-content">Legacy review</div>');
+    });
+    const revText = await legacyRev.task.fetchReview('http://movie.douban.com/review/607/');
+    assert.equal(revText, 'Legacy review');
+    assert.deepEqual(legacyRevCalls, ['https://movie.douban.com/review/607/']);
+});
+
+await check('security: detail and JSON fetchers reject login/challenge redirects via assertNotChallengePage', async () => {
+    const parser = await load('services/html_parser.js');
+    const parse = parser.namespace.default;
+    const challengeResponses = [
+        {url: 'https://accounts.douban.com/passport/login', status: 401},
+        {url: 'https://sec.douban.com/a', status: 429},
+    ];
+    for (const {url: challengeUrl, status: expectedStatus} of challengeResponses) {
+        const fakeHtml = async () => ({
+            status: 200,
+            url: challengeUrl,
+            text: async () => '<div class="article"><div id="link-report"><div class="note">trap</div></div><div class="mainphoto"><img src="https://img1.doubanio.com/x.jpg"></div></div>',
+        });
+        const rev = await setup('review', fakeHtml);
+        rev.task.parseHTML = parse;
+        await assert.rejects(() => rev.task.fetchReview('https://movie.douban.com/review/1/'),
+            err => err.name === 'TaskError' && err.httpStatus === expectedStatus);
+
+        const note = await setup('note', fakeHtml);
+        note.task.parseHTML = parse;
+        await assert.rejects(() => note.task.fetchNote('https://www.douban.com/note/1/'),
+            err => err.name === 'TaskError' && err.httpStatus === expectedStatus);
+
+        const ann = await setup('annotation', fakeHtml);
+        ann.task.parseHTML = parse;
+        await assert.rejects(() => ann.task.fetchAnnotation('https://book.douban.com/annotation/1/'),
+            err => err.name === 'TaskError' && err.httpStatus === expectedStatus);
+        await assert.rejects(() => ann.task.fetchWebAnnotation('https://book.douban.com/annotation/1/'),
+            err => err.name === 'TaskError' && err.httpStatus === expectedStatus);
+
+        const photo = await setup('photo', fakeHtml);
+        photo.task.parseHTML = parse;
+        await assert.rejects(() => photo.task.fetchPhotoDetail('https://www.douban.com/photos/photo/1/'),
+            err => err.name === 'TaskError' && err.httpStatus === expectedStatus);
+
+        const statusTask = await setup('status', async () => ({
+            status: 200,
+            url: challengeUrl,
+            json: async () => ({id: '99', text: 'fake'}),
+        }));
+        await assert.rejects(() => statusTask.task.fetchStatusFulltext('99'),
+            err => err.name === 'TaskError' && err.httpStatus === expectedStatus);
+    }
 });
 
 await check('security: Interest rejects cross-origin pagination in podcast web crawlers before fetch', async () => {

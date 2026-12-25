@@ -71,6 +71,7 @@ export default class Doulist extends Task {
                 });
                 throw new TaskError('豆瓣服务器返回错误');
             }
+            assertNotChallengePage(null, '豆列接口', response.url);
             const json = await response.json();
             if (!json || json.code || !Array.isArray(json.doulists)) {
                 await recordDiagnostic(this.diagnosticRunId, 'doulist.api', {
@@ -179,6 +180,7 @@ export default class Doulist extends Task {
                         const parsed = validateHttpsUrl(doulist.url, {
                             allowedHosts: DOUBAN_ALLOWED_HOSTS,
                             label: '豆列页面地址',
+                            upgradeHttp: true,
                         });
                         if (['www.douban.com', 'douban.com'].includes(parsed.hostname) &&
                             (parsed.pathname === `/doulist/${doulistId}/` || parsed.pathname === `/doulist/${doulistId}`)) {

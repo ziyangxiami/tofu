@@ -23,7 +23,6 @@
     "content_scripts": [
         {
             "matches": [
-                "http://*.douban.com/*",
                 "https://*.douban.com/*"
             ],
             "js": ["assistant.js", "shortcuts.js"],

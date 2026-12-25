@@ -93,33 +93,72 @@ export function validateHttpsUrl(candidate, {
     baseUrl,
     allowedHosts = DOUBAN_ALLOWED_HOSTS,
     label = '请求地址',
+    upgradeHttp = false,
 } = {}) {
-    if (typeof candidate !== 'string' || !candidate.trim()) {
+    let raw = '';
+    if (typeof candidate === 'string') {
+        raw = candidate.trim();
+    } else if (candidate instanceof URL ||
+        (candidate && typeof candidate === 'object' && typeof candidate.href === 'string' && typeof candidate.protocol === 'string')) {
+        raw = candidate.href.trim();
+    }
+    if (!raw) {
         throw new TaskError(`${label}无效或不受支持，已阻止请求`);
     }
     let url;
     try {
-        url = baseUrl !== undefined ? new URL(candidate.trim(), baseUrl) : new URL(candidate.trim());
+        url = baseUrl !== undefined ? new URL(raw, baseUrl) : new URL(raw);
     } catch (_) {
         throw new TaskError(`${label}无效或不受支持，已阻止请求`);
     }
-    if (url.protocol !== 'https:' || url.username || url.password || url.port ||
-        !isHostAllowed(url.hostname, allowedHosts)) {
+    if (url.username || url.password || url.port || !isHostAllowed(url.hostname, allowedHosts)) {
+        throw new TaskError(`${label}协议或域名不受允许，已阻止请求`);
+    }
+    if (upgradeHttp && url.protocol === 'http:') {
+        url.protocol = 'https:';
+    }
+    if (url.protocol !== 'https:') {
         throw new TaskError(`${label}协议或域名不受允许，已阻止请求`);
     }
     return url;
 }
 
 export function validateFetchTarget(resource) {
-    const rawUrl = typeof resource === 'string'
-        ? resource
-        : (resource && typeof resource.url === 'string' ? resource.url : '');
+    let rawUrl = '';
+    if (typeof resource === 'string') {
+        rawUrl = resource;
+    } else if (resource instanceof URL) {
+        rawUrl = resource.href;
+    } else if (resource && typeof resource === 'object') {
+        if (typeof resource.url === 'string') {
+            rawUrl = resource.url;
+        } else if (typeof resource.href === 'string') {
+            rawUrl = resource.href;
+        }
+    }
     const url = validateHttpsUrl(rawUrl, {
         allowedHosts: FETCH_ALLOWED_HOSTS,
         label: '网络请求地址',
     });
     const includeCredentials = isHostAllowed(url.hostname, DOUBAN_ALLOWED_HOSTS);
     return {url, includeCredentials};
+}
+
+export function validateFetchRedirect(location, baseUrl) {
+    if (typeof location !== 'string' || !location.trim()) {
+        throw new TaskError('网络请求重定向缺少目标地址，已阻止请求');
+    }
+    let nextUrl;
+    try {
+        nextUrl = new URL(location.trim(), baseUrl);
+    } catch (_) {
+        throw new TaskError('网络请求重定向地址无效，已阻止请求');
+    }
+    const target = validateFetchTarget(nextUrl);
+    if (target.includeCredentials) {
+        assertNotChallengePage(null, '网络请求', target.url.href);
+    }
+    return target;
 }
 
 export function assertNotChallengePage(html, label = '页面', responseUrl = '') {

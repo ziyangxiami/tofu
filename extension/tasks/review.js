@@ -1,7 +1,7 @@
 'use strict';
 import Task from '../services/Task.js';
 import TaskError from '../services/TaskError.js';
-import {numericId, validatePage, pageStep, DOUBAN_ALLOWED_HOSTS, validateHttpsUrl} from './_validation.js';
+import {numericId, validatePage, pageStep, assertNotChallengePage, DOUBAN_ALLOWED_HOSTS, validateHttpsUrl} from './_validation.js';
 import Storage  from "../storage.js";
 
 const PAGE_SIZE = 50;
@@ -13,6 +13,7 @@ export default class Review extends Task {
         const parsedUrl = validateHttpsUrl(url, {
             allowedHosts: DOUBAN_ALLOWED_HOSTS,
             label: '评论页面地址',
+            upgradeHttp: true,
         });
         let fetch = await this.fetch
         let response = await fetch(parsedUrl.href);
@@ -21,6 +22,7 @@ export default class Review extends Task {
         }
         let htmlText = await response.text();
         let html = this.parseHTML(htmlText);
+        assertNotChallengePage(html, '评论页面', response.url);
         let contentNode = html.querySelector('.review-content') || html.querySelector('#link-report') || html.querySelector('.article');
         
         if (!contentNode) {
@@ -46,6 +48,7 @@ export default class Review extends Task {
                 if (response.status !== 200) {
                     throw new TaskError('豆瓣服务器返回错误');
                 }
+                assertNotChallengePage(null, '评论接口', response.url);
                 let json = await response.json();
                 const total = validatePage(json, 'reviews', start);
                 if (typeTotal === null) {

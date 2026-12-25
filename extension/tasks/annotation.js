@@ -21,6 +21,7 @@ export default class Annotation extends Task {
         if (response.status !== 200) {
             throw new TaskError('读书笔记正文获取失败，已保留旧备份');
         }
+        assertNotChallengePage(null, '读书笔记接口', response.url);
         let json = await response.json();
         if (!json || json.code || String(json.id) !== String(topicId)) {
             throw new TaskError('无法识别读书笔记正文，已保留旧备份');
@@ -49,6 +50,7 @@ export default class Annotation extends Task {
         const parsedUrl = validateHttpsUrl(url, {
             allowedHosts: DOUBAN_ALLOWED_HOSTS,
             label: '读书笔记页面地址',
+            upgradeHttp: true,
         });
         let topicMatch = parsedUrl.pathname.match(/^(?:\/group)?\/topic\/(\d+)\/?$/);
         if (topicMatch) {
@@ -61,6 +63,7 @@ export default class Annotation extends Task {
             throw new TaskError('读书笔记正文获取失败，已保留旧备份');
         }
         let html = this.parseHTML(await response.text());
+        assertNotChallengePage(html, '读书笔记页面', response.url);
         let node = html.querySelector('#link-report') || html.querySelector('.article') || html.querySelector('.annotation-content');
         if (!node) throw new TaskError('无法识别读书笔记正文，已保留旧备份');
         return node.innerHTML;
@@ -70,12 +73,14 @@ export default class Annotation extends Task {
         const parsedUrl = validateHttpsUrl(url, {
             allowedHosts: DOUBAN_ALLOWED_HOSTS,
             label: '读书笔记页面地址',
+            upgradeHttp: true,
         });
         let response = await this.fetch(parsedUrl.href);
         if (response.status !== 200) {
             throw new TaskError('读书笔记正文获取失败，已保留旧备份');
         }
         let html = this.parseHTML(await response.text());
+        assertNotChallengePage(html, '读书笔记页面', response.url);
         let content = html.querySelector('#link-report');
         if (!content) throw new TaskError('无法识别读书笔记正文，已保留旧备份');
         let created = html.querySelector('.annotation-info .pubtime');
@@ -133,6 +138,7 @@ export default class Annotation extends Task {
             nextURL = validateHttpsUrl(nextURL, {
                 allowedHosts: DOUBAN_ALLOWED_HOSTS,
                 label: '读书笔记分页地址',
+                upgradeHttp: true,
             }).href;
             if (visited.has(nextURL)) {
                 throw new TaskError('豆瓣读书笔记分页重复，已保存此前页面');
@@ -167,6 +173,7 @@ export default class Annotation extends Task {
                             baseUrl: nextURL,
                             allowedHosts: DOUBAN_ALLOWED_HOSTS,
                             label: '读书笔记页面地址',
+                            upgradeHttp: true,
                         });
                     } catch (_) {
                         continue;
@@ -215,6 +222,7 @@ export default class Annotation extends Task {
                 baseUrl: nextURL,
                 allowedHosts: DOUBAN_ALLOWED_HOSTS,
                 label: '读书笔记分页地址',
+                upgradeHttp: true,
             }).href : null;
             if (visited.size > 0 && pageIds.length === 0) {
                 throw new TaskError('豆瓣读书笔记续页未返回内容，已保留旧备份');
@@ -284,6 +292,7 @@ export default class Annotation extends Task {
                             baseUrl: nextURL,
                             allowedHosts: DOUBAN_ALLOWED_HOSTS,
                             label: '读书笔记页面地址',
+                            upgradeHttp: true,
                         });
                     } catch (_) {
                         continue;
@@ -326,6 +335,7 @@ export default class Annotation extends Task {
                 baseUrl: nextURL,
                 allowedHosts: DOUBAN_ALLOWED_HOSTS,
                 label: '读书笔记分页地址',
+                upgradeHttp: true,
             }).href : null;
         }
     }
