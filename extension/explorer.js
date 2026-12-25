@@ -77,7 +77,7 @@ class Panel {
         const rawId = location.search.replace(/^\?/, '');
         this.userId = /^[1-9]\d*$/.test(rawId) && Number.isSafeInteger(Number(rawId)) ? Number(rawId) : null;
         this.clear();
-        $(container).off('click.preview').on('click.preview', '.image.preview>img', event => PictureModal.show(event.currentTarget.dataset.src));
+        $(container).off('click.preview').on('click.preview', '.image.preview>button', event => PictureModal.show(event.currentTarget.dataset.src));
     }
 
     get storage() {
@@ -873,8 +873,8 @@ const TEMPLATE_ALBUM = `\
 </div>`;
 const TEMPLATE_PHOTO = `\
 <div class="column photo is-one-quarter">
-  <figure class="image is-fullwidth" style="margin-bottom: 0.5rem; max-height: 170px; overflow: hidden;">
-    <a class="album-url"><img></a>
+  <figure class="image is-fullwidth" style="margin-bottom: 0.5rem;">
+    <button type="button" class="album-url"><img></button>
   </figure>
   <p class="subtitle is-size-7 description"></p>
 </div>`;
@@ -962,9 +962,13 @@ class Photo extends Panel {
         let $photos = $(TEMPLATE_COLUMNS);
         for (let { photo, version } of collection) {
             let $photo = $(TEMPLATE_PHOTO);
-            $photo.find('.image img').attr('src', photo.cover).click(() => {
-                PictureModal.show(photo.raw);
-            });
+            const description = (photo.description || '').trim();
+            $photo.find('.image img').attr('src', photo.cover);
+            $photo.find('.album-url')
+                .attr('aria-label', description ? `查看大图：${description}` : '查看大图')
+                .click(() => {
+                    PictureModal.show(photo.raw);
+                });
             $photo.find('.description').text(photo.description);
             version < currentVersion && $photo.addClass('is-obsolete');
             $photo.appendTo($photos);

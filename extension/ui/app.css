@@ -872,3 +872,25 @@ input[type=checkbox] {
 .has-text-danger {
     color: #a2382d!important;
 }
+.explorer-page .media-content {
+    overflow:visible;
+    min-width:0;
+}
+.image.preview,.photo>.image {
+    overflow:visible;
+}
+.image.preview>button,.photo .album-url {
+    display:block;
+    width:100%;
+    padding:0;
+    border:0;
+    background:transparent;
+    overflow:hidden;
+    cursor:pointer;
+}
+.image.preview>button {
+    height:100%;
+}
+.photo .album-url {
+    max-height:170px;
+}
