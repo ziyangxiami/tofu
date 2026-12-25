@@ -238,6 +238,49 @@ assert.equal(contents[0].classList.contains('is-hidden'), false);
 assert.equal(panel.toggle('service'), true);
 assert.equal(panel.activeTab, contents[1]);
 
+// TabPanel must mark tab wrapper <li> elements as role="presentation" so role="tablist" owns role="tab" directly.
+const tabListAttrs = new Map();
+const tabListEl = {setAttribute: (k, v) => tabListAttrs.set(k, v)};
+const richTabs = ['general', 'service'].map((name, index) => {
+    const itemAttrs = new Map();
+    const linkAttrs = new Map();
+    const link = {
+        setAttribute: (k, v) => linkAttrs.set(k, v),
+        closest: selector => selector === 'ul' ? tabListEl : null,
+        addEventListener: () => {},
+        attrs: linkAttrs,
+    };
+    const item = {
+        dataset: {tab: name},
+        classList: classList(...(index ? [] : ['is-active'])),
+        querySelector: selector => selector === 'a' ? link : null,
+        attrs: itemAttrs,
+        link,
+    };
+    if (index === 0) item.setAttribute = (k, v) => itemAttrs.set(k, v);
+    return item;
+});
+const richContents = ['general', 'service'].map(name => {
+    const attrs = new Map();
+    return {getAttribute: () => name, setAttribute: (k, v) => attrs.set(k, v), classList: classList('is-hidden'), attrs};
+});
+const richTabContext = vm.createContext({
+    EventTarget, Event, location: {hash: ''}, window: {addEventListener: () => {}},
+    $: selector => collection(selector === '.tabs' ? richTabs : richContents),
+});
+const richTabModule = new vm.SourceTextModule(source('ui/tab.js'), {context: richTabContext});
+await richTabModule.link(() => {});
+await richTabModule.evaluate();
+new richTabModule.namespace.default('.tabs', '.contents');
+assert.equal(tabListAttrs.get('role'), 'tablist');
+assert.equal(richTabs[0].attrs.get('role'), 'presentation');
+assert.equal(richTabs[0].link.attrs.get('role'), 'tab');
+assert.equal(richTabs[0].link.attrs.get('aria-selected'), 'true');
+assert.equal(richTabs[0].link.attrs.get('tabindex'), '0');
+assert.equal(richTabs[1].link.attrs.get('role'), 'tab');
+assert.equal(richTabs[1].link.attrs.get('aria-selected'), 'false');
+assert.equal(richTabs[1].link.attrs.get('tabindex'), '-1');
+
 // Ratings in imported or older backups need not already be JavaScript numbers.
 context.location = {search: '?123'};
 context.XLSX = {utils: {
