@@ -479,6 +479,64 @@ await check('photo: skips unresolvable special album with warning and publishes 
     assert(warnings.some(m => m.includes('广播相册')));
     assert(warnings.some(m => m.includes('跳过 1 个')));
 });
+await check('photo: default-only system album succeeds with zero saved albums and publishes version', async () => {
+    const warnings = [];
+    const db = storage([{table: 'photo', version: 1}]);
+    let requests = 0;
+    const {task} = await setup('photo', async () => {
+        requests++;
+        return json({
+            total: 1,
+            photo_albums: [
+                {id: 'default', title: '广播相册', url: 'https://www.douban.com/people/1/photos', photos_count: 0},
+            ],
+        });
+    }, db);
+    task.logger = {debug() {}, warning: msg => warnings.push(msg), error() {}};
+    await task.run();
+    assert.equal(requests, 1);
+    assert.equal(db.album.rows.size, 0);
+    assert.equal(db.photo.rows.size, 0);
+    assert.equal((await db.version.get('photo')).version, 2);
+    assert.equal(task.completion, 0);
+    assert.equal(task.total, 0);
+    assert(warnings.some(m => m.includes('广播相册')));
+    assert(warnings.some(m => m.includes('跳过 1 个')));
+});
+await check('photo: known system album variants succeed with zero saved albums', async () => {
+    for (const album of [
+        {id: 'status', title: '广播相册', url: 'https://m.douban.com/mine/photos'},
+        {id: 'broadcast', title: '默认相册'},
+        {id: 'sys_default', title: '默认相册', is_default: true},
+    ]) {
+        const db = storage([{table: 'photo', version: 1}]);
+        const {task} = await setup('photo', async () => json({total: 1, photo_albums: [album]}), db);
+        await task.run();
+        assert.equal(db.album.rows.size, 0);
+        assert.equal((await db.version.get('photo')).version, 2);
+        assert.equal(task.completion, 0);
+        assert.equal(task.total, 0);
+    }
+});
+for (const album of [
+    {id: 'unknown', url: 'https://www.douban.com/photos/album/invalid/'},
+    {id: 'default', url: 'https://www.douban.com/photos/album/invalid/'},
+    {id: 'unknown', url: 'https://www.douban.com/photo_album/invalid/'},
+    {id: 'default', url: 'https://example.com/people/1/photos'},
+    {id: 'unknown', url: 'https://example.com/photos/album/10/'},
+    {id: 'unknown'},
+    {is_default: true, url: 'https://www.douban.com/people/1/photos'},
+]) {
+    await check('photo: unrecognized or malformed non-numeric album still fails and preserves version', async () => {
+        const db = storage([{table: 'photo', version: 1}]);
+        const old = {id: 10, version: 1, album: {title: 'saved'}};
+        await db.album.put(old);
+        const {task} = await setup('photo', async () => json({total: 1, photo_albums: [album]}), db);
+        await assert.rejects(() => task.run(), /相册缺少有效 ID/);
+        assert.deepEqual(await db.album.get(10), old);
+        assert.equal((await db.version.get('photo')).version, 1);
+    });
+}
 for (const url of ['https://example.com/photos/album/10/', 'https://www.douban.com/people/10/photos',
     'https://www.douban.com/photos/album/0/', 'https://www.douban.com/photos/album/9007199254740992/']) {
     await check('photo: an unresolvable ID fails without guessing or publishing a new version', async () => {
