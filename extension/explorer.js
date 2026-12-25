@@ -1,6 +1,7 @@
 'use strict';
 import TabPanel from './ui/tab.js';
 import Paginator from './ui/paginator.js';
+import Dexie from './vendor/dexie.js';
 import Storage from './storage.js';
 import ServiceProxy from "./services/ServiceProxy.js";
 import UI from './ui/interactions.js';
@@ -489,20 +490,19 @@ class Interest extends SegmentsPanel {
         let currentVersion = versionInfo.version;
         let collection;
         if (this.type === 'podcast' && this.status === 'mark') {
-            let [marked, listened] = await Promise.all([
-                storage.local.interest.where({ type: 'podcast', status: 'mark' }).toArray(),
-                storage.local.interest.where({ type: 'podcast', status: 'done' }).toArray(),
-            ]);
-            let subscribedRows = [...marked, ...listened.filter(row => row?.interest?.subscribed)];
-            subscribedRows.sort((a, b) => {
-                let tA = String(a.interest?.subscribe_time || a.interest?.create_time || '');
-                let tB = String(b.interest?.subscribe_time || b.interest?.create_time || '');
-                let cmp = tB.localeCompare(tA);
-                return cmp !== 0 ? cmp : (Number(b.id) - Number(a.id));
-            });
-            if (!total) total = subscribedRows.length;
             let start = this.pageSize * (this.page - 1);
-            collection = subscribedRows.slice(start, start + this.pageSize);
+            let maxKey = () => Array.isArray(Dexie.maxKey) ? [[]] : Dexie.maxKey;
+            let range = () => storage.local.interest
+                .where('[podcastSub+podcastSortTime+id]')
+                .between([1, Dexie.minKey, Dexie.minKey], [1, maxKey(), maxKey()]);
+            collection = await range()
+                .reverse()
+                .offset(start)
+                .limit(this.pageSize)
+                .toArray();
+            if (!total) {
+                total = await range().count();
+            }
         } else {
             collection = await storage.local.interest
                 //.where({ version: currentVersion, type: this.type, status: this.status })
@@ -706,16 +706,16 @@ class Note extends Panel {
             return 0;
         }
         let currentVersion = versionInfo.version;
-        let rows = await storage.local.note.toArray();
-        rows.sort((a, b) => {
-            let cmp = String(b.note?.create_time || '').localeCompare(String(a.note?.create_time || ''));
-            return cmp !== 0 ? cmp : (Number(b.id) - Number(a.id));
-        });
-        if (!total) {
-            total = rows.length;
-        }
         let start = this.pageSize * (this.page - 1);
-        let collection = rows.slice(start, start + this.pageSize);
+        let collection = await storage.local.note
+            .orderBy('[sortTime+id]')
+            .reverse()
+            .offset(start)
+            .limit(this.pageSize)
+            .toArray();
+        if (!total) {
+            total = await storage.local.note.count();
+        }
         storage.local.close();
         for (let {id, version, note} of collection) {
             let $note = $(TEMPLATE_NOTE);
