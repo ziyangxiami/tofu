@@ -149,8 +149,10 @@ await check('7085 advertised / 1101 unique API records: publish and round-trip a
     const records = XLSX.utils.sheet_to_json(workbook.Sheets['看过'], {header: 1});
     assert.equal(records.length, 7086, 'one header plus every saved record');
     assert.equal(new Set(records.slice(1).map(record => record[3])).size, 7085);
-    assert.equal(records[1][0], 'Movie 7085');
-    assert.equal(records.at(-1)[0], 'Movie 1');
+    assert.equal(records[1][0], 'Movie 1101');
+    assert.equal(records.at(-1)[0], 'Movie 1102');
+    const exportedTitles = new Set(records.slice(1).map(record => record[0]));
+    assert(exportedTitles.has('Movie 1') && exportedTitles.has('Movie 7085'));
     largeDiagnostics = copy((await getDiagnosticReport()).entries);
     storage.local.close();
 });
@@ -586,6 +588,76 @@ await check('podcast: backs up both listened (API) and subscribed (web) without 
     assert.equal(subSheet[1][4], '2026-12-18');
     assert.equal(subSheet[2][0], '半拿铁 | 商业沉浮录');
     assert.equal(subSheet[2][4], '2024-01-17');
+    storage.local.close();
+});
+
+await check('exportInterest sorts non-podcast sheets by create_time descending and compareInterest tracks create_time updates', async () => {
+    const {storage, task} = await setup(async () => json({start: 0, count: 50, total: 0, interests: []}));
+    const mkRow = (id, subjectId, type, status, title, createTime) => ({
+        id,
+        subject: subjectId,
+        type,
+        status,
+        version: 2,
+        interest: {
+            id,
+            status,
+            comment: '',
+            tags: [],
+            rating: {value: 5},
+            create_time: createTime,
+            is_private: false,
+            subject: {
+                id: String(subjectId),
+                type,
+                title,
+                url: `https://${type}.douban.com/subject/${subjectId}/`,
+                rating: {value: 9.0},
+            },
+        },
+    });
+    await storage.local.interest.bulkPut([
+        mkRow(1001, 2001, 'movie', 'done', 'Baccano (older ID, newest time)', '2026-12-20 10:00:00'),
+        mkRow(9001, 2002, 'movie', 'done', 'Movie Tie Low ID', '2026-12-10 09:00:00'),
+        mkRow(9002, 2003, 'movie', 'done', 'Movie Tie High ID', '2026-12-10 09:00:00'),
+        mkRow(8000, 2004, 'movie', 'done', 'Movie Web Date Only', '2026-12-15'),
+        mkRow(500, 3001, 'book', 'done', 'Book Moved From Wish', '2026-12-21 08:30:00'),
+        mkRow(9500, 3002, 'book', 'done', 'Book Older Time Newer ID', '2026-12-01 08:30:00'),
+    ]);
+
+    const exporter = new Exporter();
+    await exporter.exportInterest(storage);
+    const XLSX = context.XLSX;
+    const bytes = XLSX.write(exporter.workbook, {bookType: 'xlsx', type: 'array'});
+    const workbook = XLSX.read(bytes, {type: 'array'});
+
+    const movieRows = XLSX.utils.sheet_to_json(workbook.Sheets['看过'], {header: 1}).slice(1);
+    assert.deepEqual(copy(movieRows.map(r => r[0])), [
+        'Baccano (older ID, newest time)',
+        'Movie Web Date Only',
+        'Movie Tie High ID',
+        'Movie Tie Low ID',
+    ]);
+
+    const bookRows = XLSX.utils.sheet_to_json(workbook.Sheets['读过'], {header: 1}).slice(1);
+    assert.deepEqual(copy(bookRows.map(r => r[0])), [
+        'Book Moved From Wish',
+        'Book Older Time Newer ID',
+    ]);
+
+    // compareInterest: same-day date-only fallback must not overwrite precise API timestamp
+    const existingPrecise = (await storage.local.interest.get(1001)).interest;
+    assert.equal(task.compareInterest(existingPrecise, {...existingPrecise, create_time: '2026-12-20'}), true);
+    // Upgrading date-only to precise same-day timestamp IS a change
+    assert.equal(task.compareInterest({...existingPrecise, create_time: '2026-12-20'}, existingPrecise), false);
+    // Updating create_time to a new timestamp IS a change and persists via processInterest
+    const updatedInterest = {...existingPrecise, create_time: '2026-12-22 15:45:00'};
+    assert.equal(task.compareInterest(existingPrecise, updatedInterest), false);
+    await task.processInterest(updatedInterest, 3, 'movie');
+    const saved = await storage.local.interest.get(1001);
+    assert.equal(saved.interest.create_time, '2026-12-22 15:45:00');
+    assert.equal(saved.history[2].create_time, '2026-12-20 10:00:00');
+
     storage.local.close();
 });
 
