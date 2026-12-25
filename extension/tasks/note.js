@@ -2,7 +2,7 @@
 import Task from '../services/Task.js';
 import TaskError from '../services/TaskError.js';
 import {recordDiagnostic} from '../services/diagnostics.js';
-import {numericId, validatePage, pageStep, assertNotChallengePage} from './_validation.js';
+import {numericId, validatePage, pageStep, assertNotChallengePage, DOUBAN_ALLOWED_HOSTS, validateHttpsUrl} from './_validation.js';
 
 
 const PAGE_SIZE = 50;
@@ -26,6 +26,7 @@ export default class Note extends Task {
         if (response.status != 200) {
             throw new TaskError('日记正文获取失败，已保留旧备份');
         }
+        assertNotChallengePage(null, '日记接口', response.url);
         let json = await response.json();
         if (!json || json.code || String(json.id) !== String(topicId)) {
             throw new TaskError('无法识别日记正文，已保留旧备份');
@@ -53,17 +54,23 @@ export default class Note extends Task {
     }
 
     async fetchNote(url) {
-        let topicMatch = String(url || '').match(/\/topic\/(\d+)\/?/);
+        const parsedUrl = validateHttpsUrl(url, {
+            allowedHosts: DOUBAN_ALLOWED_HOSTS,
+            label: '日记页面地址',
+            upgradeHttp: true,
+        });
+        let topicMatch = parsedUrl.pathname.match(/^(?:\/group)?\/topic\/(\d+)\/?$/);
         if (topicMatch) {
-            let topic = await this.fetchTopicNote(topicMatch[1], {url});
+            let topic = await this.fetchTopicNote(topicMatch[1], {url: parsedUrl.href});
             return topic.fulltext;
         }
         let fetch = await this.fetch
-        let response = await fetch(url);
+        let response = await fetch(parsedUrl.href);
         if (response.status != 200) {
             throw new TaskError('日记正文获取失败，已保留旧备份');
         }
         let html = this.parseHTML(await response.text());
+        assertNotChallengePage(html, '日记页面', response.url);
         let node = html.querySelector('#link-report>.note') || html.querySelector('#link-report') || html.querySelector('.note-content');
         if (!node) throw new TaskError('无法识别日记正文，已保留旧备份');
         return node.innerHTML;
@@ -121,12 +128,25 @@ export default class Note extends Task {
             let foundNewOnPage = false;
             const seenPageHrefs = new Set();
             for (let link of links) {
-                let href = (link.getAttribute?.('href') || '').trim();
-                if (!href || seenPageHrefs.has(href)) continue;
+                let rawHref = (link.getAttribute?.('href') || '').trim();
+                if (!rawHref) continue;
+                let parsedHref;
+                try {
+                    parsedHref = validateHttpsUrl(rawHref, {
+                        baseUrl: nextURL,
+                        allowedHosts: DOUBAN_ALLOWED_HOSTS,
+                        label: '日记页面地址',
+                        upgradeHttp: true,
+                    });
+                } catch (_) {
+                    continue;
+                }
+                let href = parsedHref.href;
+                if (seenPageHrefs.has(href)) continue;
                 seenPageHrefs.add(href);
 
-                let topicMatch = href.match(/\/topic\/(\d+)\/?/);
-                let noteMatch = !topicMatch ? href.match(/\/note\/(\d+)\/?/) : null;
+                let topicMatch = parsedHref.pathname.match(/^(?:\/group)?\/topic\/(\d+)\/?$/);
+                let noteMatch = !topicMatch ? parsedHref.pathname.match(/^\/note\/(\d+)\/?$/) : null;
                 if (!topicMatch && !noteMatch) continue;
 
                 let noteId = numericId(topicMatch ? topicMatch[1] : noteMatch[1], '日记');
@@ -168,7 +188,12 @@ export default class Note extends Task {
             if (!fullCrawl && !foundNewOnPage) break;
             let nextLink = html.querySelector('.paginator .next a');
             let nextHref = nextLink ? (nextLink.getAttribute?.('href') || '').trim() : '';
-            nextURL = nextHref ? new URL(nextHref, nextURL).toString() : null;
+            nextURL = nextHref ? validateHttpsUrl(nextHref, {
+                baseUrl: nextURL,
+                allowedHosts: DOUBAN_ALLOWED_HOSTS,
+                label: '日记分页地址',
+                upgradeHttp: true,
+            }).href : null;
         }
     }
 
@@ -192,6 +217,7 @@ export default class Note extends Task {
                 }
                 throw new TaskError('豆瓣服务器返回错误');
             }
+            assertNotChallengePage(null, '日记接口', response.url);
             const json = await response.json();
             if (!json) {
                 await recordDiagnostic(this.diagnosticRunId, 'note.api', {

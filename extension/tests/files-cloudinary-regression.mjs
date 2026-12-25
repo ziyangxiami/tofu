@@ -278,6 +278,10 @@ await check('valid doubanio.com upload through Service.getFetchURL omits cookies
     const queueMod = new vm.SourceTextModule(source('services/AsyncBlockingQueue.js'), {context: serviceContext});
     const eventMod = new vm.SourceTextModule(source('services/StateChangeEvent.js'), {context: serviceContext});
     const loggerMod = new vm.SourceTextModule(source('services/Logger.js'), {context: serviceContext});
+    const taskErrorMod = new vm.SourceTextModule(source('services/TaskError.js'), {context: serviceContext});
+    const validationMod = new vm.SourceTextModule(source('tasks/_validation.js'), {context: serviceContext});
+    await taskErrorMod.link(() => {}); await taskErrorMod.evaluate();
+    await validationMod.link(() => taskErrorMod); await validationMod.evaluate();
     const defaults = synthetic({default: class FakeTask {}});
     const serviceMod = new vm.SourceTextModule(source('service.js'), {context: serviceContext});
     await serviceMod.link(specifier => ({
@@ -288,6 +292,7 @@ await check('valid doubanio.com upload through Service.getFetchURL omits cookies
         './services/Logger.js': loggerMod,
         './services/diagnostics.js': synthetic({recordDiagnostic: async () => {}, newDiagnosticRunId: () => 'run-1'}),
         './tasks/migrate/MigrationTask.js': synthetic({validId: v => Number(v), countVersionRows: async () => 0}),
+        './tasks/_validation.js': validationMod,
     })[specifier] || defaults);
     await serviceMod.evaluate();
     const Service = serviceMod.namespace.default;

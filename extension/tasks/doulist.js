@@ -2,7 +2,7 @@
 import Task from '../services/Task.js';
 import TaskError from '../services/TaskError.js';
 import {recordDiagnostic} from '../services/diagnostics.js';
-import {pageStep, htmlPageCount, assertNotChallengePage} from './_validation.js';
+import {pageStep, htmlPageCount, assertNotChallengePage, DOUBAN_ALLOWED_HOSTS, validateHttpsUrl} from './_validation.js';
 import {fetchRowsByKey, bulkPutPage, bulkUpsertPage} from './_batch.js';
 
 
@@ -72,6 +72,7 @@ export default class Doulist extends Task {
                 });
                 throw new TaskError('豆瓣服务器返回错误');
             }
+            assertNotChallengePage(null, '豆列接口', response.url);
             const json = await response.json();
             if (!json || json.code || !Array.isArray(json.doulists)) {
                 await recordDiagnostic(this.diagnosticRunId, 'doulist.api', {
@@ -184,18 +185,21 @@ export default class Doulist extends Task {
                     let doulistSavedItems = 0;
                     let doulistInvalidItems = 0;
                     let doulistPageBase = `https://www.douban.com/doulist/${doulistId}/`;
-                    try {
-                        let parsed = new URL(doulist?.url);
-                        if (['https:', 'http:'].includes(parsed.protocol) &&
-                            ['www.douban.com', 'douban.com'].includes(parsed.hostname) &&
+                    if (doulist?.url != null && String(doulist.url).trim() !== '') {
+                        const parsed = validateHttpsUrl(doulist.url, {
+                            allowedHosts: DOUBAN_ALLOWED_HOSTS,
+                            label: '豆列页面地址',
+                            upgradeHttp: true,
+                        });
+                        if (['www.douban.com', 'douban.com'].includes(parsed.hostname) &&
                             (parsed.pathname === `/doulist/${doulistId}/` || parsed.pathname === `/doulist/${doulistId}`)) {
-                            doulistPageBase = doulist.url;
+                            doulistPageBase = parsed.href;
                         }
-                    } catch (_) {}
+                    }
                     for (let i = 0; i < doulistTotalPage; i ++) {
                         let fetch = await this.fetch
                         let pageURL = new URL(doulistPageBase);
-                        pageURL.searchParams.set('start', i * DOULIST_PAGE_SIZE);
+                        pageURL.searchParams.set('start', String(i * DOULIST_PAGE_SIZE));
                         let response = await fetch(pageURL.toString());
                         if (response.status != 200) {
                             throw new TaskError('豆瓣服务器返回错误');

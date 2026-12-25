@@ -28,6 +28,7 @@ import MigrateInterest from './tasks/migrate/interest.js';
 import MigrateNote from './tasks/migrate/note.js';
 import MigrateReview from './tasks/migrate/review.js';
 import {validId, countVersionRows} from './tasks/migrate/MigrationTask.js';
+import {validateFetchTarget, validateFetchRedirect, assertNotChallengePage} from './tasks/_validation.js';
 
 const RPC_METHODS = new Set(['ping', 'start', 'stop', 'createJob', 'previewMigration', 'loadSettings', 'retryLastJob', 'cancelCurrentJob']);
 const RPC_PROPERTIES = new Set(['status', 'currentJob', 'displayJob', 'debug', 'requestInterval', 'adaptivePacing', 'queuedJobCount', 'hasUnfinishedJobs', 'canRetryLastJob', 'serviceAction']);
@@ -979,8 +980,11 @@ export default class Service extends EventTarget {
         let requestCount = 0;
         let requestChain = Promise.resolve();
         const cancelError = () => Object.assign(new Error('任务已取消'), {name: 'TaskError'});
+        const taskError = message => Object.assign(new Error(message), {name: 'TaskError'});
+        const MAX_REDIRECTS = 5;
+        const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
         const getHostname = resource => {
-            const urlStr = typeof resource === 'string' ? resource : (resource?.url || '');
+            const urlStr = typeof resource === 'string' ? resource : (resource?.url || resource?.href || '');
             if (!urlStr) return '';
             try {
                 return new URL(urlStr).hostname.toLowerCase();
@@ -992,14 +996,17 @@ export default class Service extends EventTarget {
             continuous === true && getHostname(resource) === 'api.cloudinary.com';
 
         let executeFetch = async (resource, init, continuous, retries, bypassPacing = false) => {
-            const method = String(init?.method ??
-                (typeof Request !== 'undefined' && Request.prototype.isPrototypeOf(resource) ? resource.method : 'GET'))
-                .toUpperCase();
+            const {url: targetUrl, includeCredentials} = validateFetchTarget(resource);
+            if (includeCredentials) {
+                assertNotChallengePage(null, '网络请求', targetUrl.href);
+            }
+            const isRequestResource = typeof Request !== 'undefined' && Request.prototype.isPrototypeOf(resource);
+            const method = String(init?.method ?? (isRequestResource ? resource.method : 'GET')).toUpperCase();
             // A failed response does not establish whether a write reached the
             // server. Only safe read methods may be retried automatically.
             let attemptsLeft = ['GET', 'HEAD', 'OPTIONS'].includes(method) ? retries : 0;
-            const urlStr = typeof resource === 'string' ? resource : (resource?.url || '');
-            const isWebPage = /^https?:\/\/(?:movie|book|music|www)\.douban\.com\/people\//i.test(urlStr);
+            const urlStr = targetUrl.href;
+            const isWebPage = /^https:\/\/(?:movie|book|music|www)\.douban\.com\/people\//i.test(urlStr);
 
             while (true) {
                 await service.continue();
@@ -1058,17 +1065,87 @@ export default class Service extends EventTarget {
                     // private bodies or headers. Keep them out of service logs.
                     logger.debug(`Fetching request... (interval: ${interval}ms)`);
 
-                    // 确保所有发给豆瓣的请求携带 credentials，否则会被当作未登录的机器流量拦截
-                    let fetchInit = Object.assign({ credentials: 'include' }, init);
+                    let currentResource = isRequestResource ? resource : targetUrl.href;
+                    let currentUrl = targetUrl;
+                    let currentIncludeCredentials = includeCredentials;
+                    let currentMethod = method;
+                    let currentInit = init;
+                    let redirectCount = 0;
+                    let response;
 
-                    // 直接使用传入的 init 参数，不再修改 Header
-                    let response = await fetch(resource, fetchInit);
-                    if (isCancelled()) throw cancelError();
+                    while (true) {
+                        // 仅向已验证的豆瓣域名请求携带 credentials，非豆瓣域名（如 doubanio、cloudinary）一律省略凭证；
+                        // 默认保持 redirect: 'follow'（避免 Chrome MV3 中 redirect: 'manual' 把正常豆瓣 301/302 变为 opaqueredirect），
+                        // 并在响应返回后强制校验最终 response.url（若显式使用 manual 或收到未跟随的 3xx 则逐跳校验 Location）。
+                        let fetchInit = Object.assign(
+                            {},
+                            currentInit,
+                            {
+                                credentials: currentIncludeCredentials ? (currentInit?.credentials ?? 'include') : 'omit',
+                                redirect: currentInit?.redirect ?? 'follow',
+                            }
+                        );
+
+                        response = await fetch(currentResource, fetchInit);
+                        if (isCancelled()) throw cancelError();
+
+                        if (response?.type === 'opaqueredirect') {
+                            throw taskError('网络请求重定向目标无法验证，已阻止请求');
+                        }
+                        if (REDIRECT_STATUSES.has(response?.status)) {
+                            if (redirectCount >= MAX_REDIRECTS) {
+                                throw taskError('网络请求重定向次数过多，已阻止请求');
+                            }
+                            const location = typeof response.headers?.get === 'function'
+                                ? response.headers.get('location')
+                                : (response.headers?.location || response.headers?.Location || '');
+                            const nextTarget = validateFetchRedirect(location, currentUrl.href);
+                            const dropBody = response.status === 303 ||
+                                ((response.status === 301 || response.status === 302) && currentMethod === 'POST');
+                            const nextMethod = dropBody ? 'GET' : currentMethod;
+                            const nextInit = Object.assign({}, currentInit, {method: nextMethod});
+                            if (dropBody) {
+                                delete nextInit.body;
+                            }
+                            if (nextTarget.url.origin !== currentUrl.origin && nextInit.headers) {
+                                const cleanedHeaders = {};
+                                if (typeof nextInit.headers.forEach === 'function') {
+                                    nextInit.headers.forEach((value, key) => {
+                                        if (!/^(?:authorization|cookie)$/i.test(key)) cleanedHeaders[key] = value;
+                                    });
+                                } else if (typeof nextInit.headers === 'object') {
+                                    for (const [key, value] of Object.entries(nextInit.headers)) {
+                                        if (!/^(?:authorization|cookie)$/i.test(key)) cleanedHeaders[key] = value;
+                                    }
+                                }
+                                nextInit.headers = cleanedHeaders;
+                            }
+                            currentResource = nextTarget.url.href;
+                            currentUrl = nextTarget.url;
+                            currentIncludeCredentials = nextTarget.includeCredentials;
+                            currentMethod = nextMethod;
+                            currentInit = nextInit;
+                            redirectCount += 1;
+                            continue;
+                        }
+
+                        if (response?.redirected && !(typeof response?.url === 'string' && response.url)) {
+                            throw taskError('网络请求重定向目标无法验证，已阻止请求');
+                        }
+                        if (typeof response?.url === 'string' && response.url) {
+                            const finalTarget = validateFetchTarget(response.url);
+                            if (finalTarget.includeCredentials) {
+                                assertNotChallengePage(null, '网络请求', finalTarget.url.href);
+                            }
+                        }
+                        break;
+                    }
+
                     logger.debug(`Fetch response status: ${response.status}`);
                     service.dispatchEvent(new Event("progress"));
                     return response;
                 } catch (error) {
-                    if (attemptsLeft <= 0) {
+                    if (error?.name === 'TaskError' || attemptsLeft <= 0) {
                         console.error(error);
                         logger.error("Fetch error:", error);
                         throw error;

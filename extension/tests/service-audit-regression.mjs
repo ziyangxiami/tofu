@@ -50,6 +50,10 @@ class FakeJob {
 const queueModule = new vm.SourceTextModule(source('services/AsyncBlockingQueue.js'), {context});
 const eventModule = new vm.SourceTextModule(source('services/StateChangeEvent.js'), {context});
 const loggerModule = new vm.SourceTextModule(source('services/Logger.js'), {context});
+const realTaskError = new vm.SourceTextModule(source('services/TaskError.js'), {context});
+const realValidation = new vm.SourceTextModule(source('tasks/_validation.js'), {context});
+await realTaskError.link(() => {}); await realTaskError.evaluate();
+await realValidation.link(() => realTaskError); await realValidation.evaluate();
 const defaults = synthetic({default: FakeTask});
 const settings = synthetic({default: {load: async () => ({}), apply() {}}, SERVICE_SETTINGS: {}});
 const job = synthetic({default: FakeJob});
@@ -66,6 +70,7 @@ await module.link(specifier => ({
     './services/Logger.js': loggerModule,
     './services/diagnostics.js': diagnostics,
     './tasks/migrate/MigrationTask.js': migrationHelpers,
+    './tasks/_validation.js': realValidation,
 })[specifier] || defaults);
 await module.evaluate();
 const Service = module.namespace.default;
@@ -133,7 +138,7 @@ const networkService = {
 const originalWait = Service.waitWithKeepAlive;
 Service.waitWithKeepAlive = async delay => { waits.push(delay); };
 context.fetch = async () => { if (++attempts === 1) throw new Error('offline'); return {status: 200}; };
-const network = Service.getFetchURL(networkService)('https://example.test/data?ck=test-sensitive-cookie',
+const network = Service.getFetchURL(networkService)('https://www.douban.com/data?ck=test-sensitive-cookie',
     {headers: {'X-Private': 'test-sensitive-header'}, body: 'test-sensitive-body'}, false, 1);
 await tick();
 assert.equal(attempts, 1);
@@ -150,13 +155,141 @@ assert(!JSON.stringify(logs).includes('test-sensitive-'), 'request secrets must 
 // including when its method is supplied by a Request instead of init.
 const writeService = {...networkService, requestInterval: 0, continue: () => Promise.resolve()};
 for (const [resource, init] of [
-    ['https://example.test/write', {method: 'POST', body: 'payload'}],
-    [new Request('https://example.test/write', {method: 'POST', body: 'payload'}), {}],
+    ['https://www.douban.com/write', {method: 'POST', body: 'payload'}],
+    [new Request('https://www.douban.com/write', {method: 'POST', body: 'payload'}), {}],
 ]) {
     let writeAttempts = 0;
     context.fetch = async () => { writeAttempts++; throw new Error('response lost after dispatch'); };
     await assert.rejects(() => Service.getFetchURL(writeService)(resource, init), /response lost after dispatch/);
     assert.equal(writeAttempts, 1, 'an uncertain write must not be automatically retried');
+}
+
+// Service.getFetchURL enforces HTTPS + host allowlist and scopes credentials strictly to Douban origins.
+{
+    const allowlistLogs = [];
+    const allowlistService = {
+        requestInterval: 0,
+        logger: {debug: (...args) => allowlistLogs.push(args), error: (...args) => allowlistLogs.push(args)},
+        dispatchEvent() {},
+        continue: () => Promise.resolve(),
+    };
+    const fetchCalls = [];
+    context.fetch = async (resource, init) => {
+        fetchCalls.push({
+            url: typeof resource === 'string' ? resource : resource.url,
+            credentials: init?.credentials,
+            redirect: init?.redirect,
+        });
+        return {status: 200};
+    };
+    const safeFetch = Service.getFetchURL(allowlistService);
+    for (const blocked of [
+        'http://www.douban.com/photos/album/101/?ck=secret-leak-token',
+        'https://example.invalid/note/304/?ck=secret-leak-token',
+        'https://douban.com.evil.invalid/note/1/',
+        'https://evil.api.cloudinary.com/v1_1/demo/image/upload',
+        'https://user:pass@www.douban.com/note/1/',
+        'https://www.douban.com:8443/note/1/',
+        'javascript:alert(1)',
+        'file:///etc/passwd',
+        new Request('http://www.douban.com/photos/album/101/'),
+        new URL('http://www.douban.com/photos/album/101/'),
+        new URL('https://example.invalid/note/1/'),
+        'https://accounts.douban.com/passport/login',
+        'https://sec.douban.com/a',
+    ]) {
+        await assert.rejects(() => safeFetch(blocked, {}, true, 2), err => err.name === 'TaskError');
+    }
+    assert.equal(fetchCalls.length, 0, 'blocked URLs must never reach fetch');
+    assert(!JSON.stringify(allowlistLogs).includes('secret-leak-token'), 'rejected URLs must not leak into service logs');
+
+    await safeFetch('https://douban.com/people/alice/', {}, true, 0);
+    await safeFetch('https://www.douban.com/note/10/', {}, true, 0);
+    await safeFetch(new URL('https://www.douban.com/note/11/'), {}, true, 0);
+    await safeFetch('https://m.douban.com/rexxar/api/v2/user/1/notes', {}, true, 0);
+    await safeFetch('https://img1.doubanio.com/view/photo/l/public/p1.jpg', {credentials: 'include'}, true, 0);
+    await safeFetch('https://doubanio.com/view/photo/l/public/p2.jpg', {}, true, 0);
+    await safeFetch('https://api.cloudinary.com/v1_1/demo/image/upload', {method: 'POST', credentials: 'include'}, true, 0);
+    assert.deepEqual(fetchCalls, [
+        {url: 'https://douban.com/people/alice/', credentials: 'include', redirect: 'follow'},
+        {url: 'https://www.douban.com/note/10/', credentials: 'include', redirect: 'follow'},
+        {url: 'https://www.douban.com/note/11/', credentials: 'include', redirect: 'follow'},
+        {url: 'https://m.douban.com/rexxar/api/v2/user/1/notes', credentials: 'include', redirect: 'follow'},
+        {url: 'https://img1.doubanio.com/view/photo/l/public/p1.jpg', credentials: 'omit', redirect: 'follow'},
+        {url: 'https://doubanio.com/view/photo/l/public/p2.jpg', credentials: 'omit', redirect: 'follow'},
+        {url: 'https://api.cloudinary.com/v1_1/demo/image/upload', credentials: 'omit', redirect: 'follow'},
+    ]);
+
+    // Normal allowlisted browser-followed redirects succeed; missing response.url on redirected response fails closed.
+    context.fetch = async () => ({status: 200, redirected: true, url: 'https://m.douban.com/people/test-user/'});
+    assert.equal((await safeFetch('https://m.douban.com/mine/', {}, true, 0)).status, 200);
+    context.fetch = async () => ({status: 200, redirected: true, url: ''});
+    await assert.rejects(() => safeFetch('https://m.douban.com/mine/', {}, true, 0), err => err.name === 'TaskError');
+
+    // Redirect targets and response.url must be validated on every hop without retrying TaskError.
+    for (const [location, expectedStatus] of [
+        ['http://www.douban.com/downgrade', undefined],
+        ['https://evil.com/steal', undefined],
+        ['https://accounts.douban.com/passport/login', 401],
+        ['https://sec.douban.com/a', 429],
+    ]) {
+        const hopUrls = [];
+        context.fetch = async (resource, init) => {
+            hopUrls.push({url: typeof resource === 'string' ? resource : resource.url, redirect: init?.redirect});
+            return {status: 302, headers: {get: name => name.toLowerCase() === 'location' ? location : null}};
+        };
+        await assert.rejects(
+            () => safeFetch('https://www.douban.com/note/10/', {redirect: 'manual'}, true, 2),
+            err => err.name === 'TaskError' && (expectedStatus === undefined || err.httpStatus === expectedStatus)
+        );
+        assert.equal(hopUrls.length, 1, `blocked redirect to ${location} must not follow or retry`);
+        assert.equal(hopUrls[0].redirect, 'manual');
+    }
+
+    // Opaque redirect fails closed.
+    context.fetch = async () => ({status: 0, type: 'opaqueredirect'});
+    await assert.rejects(() => safeFetch('https://www.douban.com/note/10/', {}, true, 2), err => err.name === 'TaskError');
+
+    // Valid allowlisted HTTPS redirect follows hop-by-hop and recomputes credentials per host.
+    {
+        const hopCalls = [];
+        context.fetch = async (resource, init) => {
+            const url = typeof resource === 'string' ? resource : resource.url;
+            hopCalls.push({url, credentials: init?.credentials, redirect: init?.redirect});
+            if (url === 'https://www.douban.com/photo/1') {
+                return {status: 302, headers: {get: name => name.toLowerCase() === 'location' ? 'https://img1.doubanio.com/view/photo/l/1.jpg' : null}};
+            }
+            return {status: 200, url};
+        };
+        const res = await safeFetch('https://www.douban.com/photo/1', {credentials: 'include', redirect: 'manual'}, true, 0);
+        assert.equal(res.status, 200);
+        assert.deepEqual(hopCalls, [
+            {url: 'https://www.douban.com/photo/1', credentials: 'include', redirect: 'manual'},
+            {url: 'https://img1.doubanio.com/view/photo/l/1.jpg', credentials: 'omit', redirect: 'manual'},
+        ]);
+    }
+
+    // Excessive redirects (>5 hops) fail closed.
+    {
+        let hopCount = 0;
+        context.fetch = async () => {
+            hopCount++;
+            return {status: 302, headers: {get: () => `https://www.douban.com/loop/${hopCount}`}};
+        };
+        await assert.rejects(() => safeFetch('https://www.douban.com/loop/0', {}, true, 0), err => err.name === 'TaskError');
+        assert.equal(hopCount, 6);
+    }
+
+    // Non-3xx responses with disallowed response.url also fail closed.
+    for (const badResponseUrl of [
+        'http://www.douban.com/note/10/',
+        'https://evil.com/note/10/',
+        'https://accounts.douban.com/passport/login',
+        'https://sec.douban.com/a',
+    ]) {
+        context.fetch = async () => ({status: 200, url: badResponseUrl});
+        await assert.rejects(() => safeFetch('https://www.douban.com/note/10/', {}, true, 0), err => err.name === 'TaskError');
+    }
 }
 
 
@@ -262,10 +395,6 @@ assert.equal(service1.displayJob.cancelled, true);
 assert.deepEqual(JSON.parse(JSON.stringify(service1.displayJob.activeTaskTypes || [])), []);
 
 // Real Service.startup() loop verification for cancel (no ghost execution) and retry (including Files re-run).
-const realValidation = new vm.SourceTextModule(source('tasks/_validation.js'), {context});
-const realTaskError = new vm.SourceTextModule(source('services/TaskError.js'), {context});
-await realTaskError.link(() => {}); await realTaskError.evaluate();
-await realValidation.link(() => realTaskError); await realValidation.evaluate();
 const realStorage = synthetic({default: class Storage {
     constructor() {
         this.global = {open: async () => {}, close() {}, account: {get: async () => null, put: async () => {}}, job: {add: async () => 1}};
@@ -328,6 +457,7 @@ await svcMod.link(specifier => ({
     './services/diagnostics.js': diagnostics,
     './storage.js': realStorage,
     './tasks/migrate/MigrationTask.js': migrationHelpers,
+    './tasks/_validation.js': realValidation,
 })[specifier] || defaults);
 await svcMod.evaluate();
 const LoopService = svcMod.namespace.default;
@@ -348,7 +478,7 @@ pausableJob.addTask({
         oldPrePause++;
         releasePause();
         context.fetch = async () => ({status: 200});
-        await this.fetch('https://example.test/paused', {}, true, 0);
+        await this.fetch('https://www.douban.com/paused', {}, true, 0);
         oldPostCancel++;
     },
     toJSON() { return {name: 'Pausable', taskType: 'Note'}; },
@@ -543,6 +673,7 @@ assert.equal(filesCalls, 1, 'retry must re-run Files after upstream Photo task')
         './services/diagnostics.js': diagnostics,
         './storage.js': retryStorage,
         './tasks/migrate/MigrationTask.js': migrationHelpers,
+        './tasks/_validation.js': realValidation,
     })[specifier] || defaults);
     await retrySvcMod.evaluate();
     const RetryService = retrySvcMod.namespace.default;

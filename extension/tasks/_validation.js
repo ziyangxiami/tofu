@@ -71,6 +71,96 @@ export function pageStep(json, requestedStart, requestedCount, total) {
     return pageSize || requestedCount;
 }
 
+export const DOUBAN_ALLOWED_HOSTS = Object.freeze(['douban.com', '*.douban.com']);
+export const FETCH_ANONYMOUS_ALLOWED_HOSTS = Object.freeze(['doubanio.com', '*.doubanio.com', 'api.cloudinary.com']);
+export const FETCH_ALLOWED_HOSTS = Object.freeze([...DOUBAN_ALLOWED_HOSTS, ...FETCH_ANONYMOUS_ALLOWED_HOSTS]);
+
+export function isHostAllowed(hostname, allowedHosts = DOUBAN_ALLOWED_HOSTS) {
+    const normalized = String(hostname || '').toLowerCase();
+    if (!normalized || normalized.startsWith('.')) return false;
+    return allowedHosts.some(rule => {
+        const target = String(rule || '').toLowerCase();
+        if (!target) return false;
+        if (target.startsWith('*.')) {
+            const suffix = target.slice(1);
+            return normalized.endsWith(suffix) && normalized.length > suffix.length;
+        }
+        return normalized === target;
+    });
+}
+
+export function validateHttpsUrl(candidate, {
+    baseUrl,
+    allowedHosts = DOUBAN_ALLOWED_HOSTS,
+    label = '请求地址',
+    upgradeHttp = false,
+} = {}) {
+    let raw = '';
+    if (typeof candidate === 'string') {
+        raw = candidate.trim();
+    } else if (candidate instanceof URL ||
+        (candidate && typeof candidate === 'object' && typeof candidate.href === 'string' && typeof candidate.protocol === 'string')) {
+        raw = candidate.href.trim();
+    }
+    if (!raw) {
+        throw new TaskError(`${label}无效或不受支持，已阻止请求`);
+    }
+    let url;
+    try {
+        url = baseUrl !== undefined ? new URL(raw, baseUrl) : new URL(raw);
+    } catch (_) {
+        throw new TaskError(`${label}无效或不受支持，已阻止请求`);
+    }
+    if (url.username || url.password || url.port || !isHostAllowed(url.hostname, allowedHosts)) {
+        throw new TaskError(`${label}协议或域名不受允许，已阻止请求`);
+    }
+    if (upgradeHttp && url.protocol === 'http:') {
+        url.protocol = 'https:';
+    }
+    if (url.protocol !== 'https:') {
+        throw new TaskError(`${label}协议或域名不受允许，已阻止请求`);
+    }
+    return url;
+}
+
+export function validateFetchTarget(resource) {
+    let rawUrl = '';
+    if (typeof resource === 'string') {
+        rawUrl = resource;
+    } else if (resource instanceof URL) {
+        rawUrl = resource.href;
+    } else if (resource && typeof resource === 'object') {
+        if (typeof resource.url === 'string') {
+            rawUrl = resource.url;
+        } else if (typeof resource.href === 'string') {
+            rawUrl = resource.href;
+        }
+    }
+    const url = validateHttpsUrl(rawUrl, {
+        allowedHosts: FETCH_ALLOWED_HOSTS,
+        label: '网络请求地址',
+    });
+    const includeCredentials = isHostAllowed(url.hostname, DOUBAN_ALLOWED_HOSTS);
+    return {url, includeCredentials};
+}
+
+export function validateFetchRedirect(location, baseUrl) {
+    if (typeof location !== 'string' || !location.trim()) {
+        throw new TaskError('网络请求重定向缺少目标地址，已阻止请求');
+    }
+    let nextUrl;
+    try {
+        nextUrl = new URL(location.trim(), baseUrl);
+    } catch (_) {
+        throw new TaskError('网络请求重定向地址无效，已阻止请求');
+    }
+    const target = validateFetchTarget(nextUrl);
+    if (target.includeCredentials) {
+        assertNotChallengePage(null, '网络请求', target.url.href);
+    }
+    return target;
+}
+
 export function assertNotChallengePage(html, label = '页面', responseUrl = '') {
     const rateLimitError = () => {
         const error = new TaskError(`${label}触发豆瓣访问限制，需要登录或安全验证（请在浏览器打开豆瓣完成验证或稍后重试），已保留旧备份`);
@@ -83,21 +173,23 @@ export function assertNotChallengePage(html, label = '页面', responseUrl = '')
         return error;
     };
     if (responseUrl) {
+        let url;
         try {
-            const url = new URL(responseUrl);
-            if (!(url.hostname === 'douban.com' || url.hostname.endsWith('.douban.com')) ||
-                url.hostname === 'accounts.douban.com' ||
-                /\/(?:login|passport)(?:\/|$)/i.test(url.pathname)) {
-                throw authError();
-            }
-            if (url.hostname === 'sec.douban.com' ||
-                /\/(?:captcha|challenge)(?:\/|$)/i.test(url.pathname) ||
-                /\/misc\/sorry(?:\/|$)/i.test(url.pathname) ||
-                (/\/misc\//i.test(url.pathname) && url.searchParams.has('original-url'))) {
-                throw rateLimitError();
-            }
-        } catch (error) {
-            if (error instanceof TaskError) throw error;
+            url = new URL(responseUrl);
+        } catch (_) {
+            throw authError();
+        }
+        if (url.protocol !== 'https:' ||
+            !isHostAllowed(url.hostname, DOUBAN_ALLOWED_HOSTS) ||
+            url.hostname === 'accounts.douban.com' ||
+            /\/(?:login|passport)(?:\/|$)/i.test(url.pathname)) {
+            throw authError();
+        }
+        if (url.hostname === 'sec.douban.com' ||
+            /\/(?:captcha|challenge)(?:\/|$)/i.test(url.pathname) ||
+            /\/misc\/sorry(?:\/|$)/i.test(url.pathname) ||
+            (/\/misc\//i.test(url.pathname) && url.searchParams.has('original-url'))) {
+            throw rateLimitError();
         }
     }
     if (!html) return;
