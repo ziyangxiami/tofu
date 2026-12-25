@@ -8,17 +8,26 @@ import vm from 'node:vm';
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const clone = value => JSON.parse(JSON.stringify(value));
 const durable = new Map();
+const localSetPayloads = [];
+let sessionSetCalls = 0;
 let failJournal = false;
-const chrome = {storage: {local: {
-    async get(key) {
-        if (key === null) return Object.fromEntries([...durable].map(([name, value]) => [name, clone(value)]));
-        return {[key]: durable.has(key) ? clone(durable.get(key)) : undefined};
+const chrome = {storage: {
+    local: {
+        async get(key) {
+            if (key === null) return Object.fromEntries([...durable].map(([name, value]) => [name, clone(value)]));
+            return {[key]: durable.has(key) ? clone(durable.get(key)) : undefined};
+        },
+        async set(values) {
+            if (failJournal) throw new Error('journal unavailable');
+            localSetPayloads.push(clone(values));
+            for (const [key, value] of Object.entries(values)) durable.set(key, clone(value));
+        },
     },
-    async set(values) {
-        if (failJournal) throw new Error('journal unavailable');
-        for (const [key, value] of Object.entries(values)) durable.set(key, clone(value));
+    session: {
+        async get() { return {}; },
+        async set() { sessionSetCalls++; },
     },
-}}};
+}};
 class CustomEvent extends Event { constructor(type, options = {}) { super(type); this.detail = options.detail; } }
 const context = vm.createContext({chrome, URL, URLSearchParams, FormData, Blob, EventTarget, Event, CustomEvent,
     console: {log() {}, debug() {}, info() {}, warning() {}, warn() {}, error() {}}, setTimeout, clearTimeout});
@@ -83,7 +92,7 @@ service.start = async () => {};
 const logger = {info() {}, error() {}, warning() {}, debug() {}};
 let cases = 0;
 async function check(name, run) {
-    durable.clear(); failJournal = false; tableRows.clear(); versions.clear();
+    durable.clear(); localSetPayloads.length = 0; sessionSetCalls = 0; failJournal = false; tableRows.clear(); versions.clear();
     await run(); cases++; console.log(`ok ${cases} - ${name}`);
 }
 const fixtures = {
@@ -120,17 +129,22 @@ await check('Draft converts real worker parser text, formatting, links, and imag
 for (const name of Object.keys(fixtures)) {
     await check(`${name}: published snapshot only; pending precedes request; confirmed rows never replay`, async () => {
         let requests = 0;
+        const prefix = `migrationReceipts:10:20:${fixtures[name].table}:2:`;
         const task = await migration(name, async url => {
             requests++;
-            const receipts = [...durable.values()][0];
-            assert(Object.values(receipts).includes('pending'));
+            const entries = [...durable.entries()].filter(([key]) => key.startsWith(prefix));
+            assert.equal(entries.length, 1, 'per-item receipt key must be written before remote request');
+            assert.equal(entries[0][1], 'pending');
             if (url.includes('/annotation/write')) return {status: 200, text: async () => '<form id="review-editor-form"><input name="nid" value="501"></form>'};
             return ok(name === 'note' ? {id: 501} : {r: 0, result: true});
         });
         await task.run();
         assert.equal(task.total, 1, 'old snapshot rows must not be migrated');
         assert.equal(task.completion, 1);
-        assert(Object.values([...durable.values()][0]).every(value => value === 'confirmed'));
+        const entries = [...durable.entries()].filter(([key]) => key.startsWith(prefix));
+        assert.equal(entries.length, 1);
+        assert.equal(entries[0][1], 'confirmed');
+        assert.deepEqual(JSON.parse(JSON.stringify(task.toJSON().checkpoint.receipts)), {});
         const sent = requests;
         const fresh = await migration(name, async () => { throw new Error('confirmed receipt must prevent replay'); });
         await fresh.run();
@@ -160,7 +174,7 @@ await check('a newer backup version cannot bypass an older pending migration', a
     });
     await assert.rejects(() => newer.run(), /尚未确认/);
     assert.equal(requests, 1);
-    assert(!durable.has('migrationReceipts:10:20:following:3'));
+    assert(![...durable.keys()].some(key => key.startsWith('migrationReceipts:10:20:following:3')));
 });
 await check('confirmed receipts remain version scoped and unrelated pending writes do not block', async () => {
     let requests = 0;
@@ -168,6 +182,8 @@ await check('confirmed receipts remain version scoped and unrelated pending writ
     await (await migration('follow', send)).run();
     durable.set('migrationReceipts:10:21:following:2', {99: 'pending'});
     durable.set('migrationReceipts:10:20:blacklist:2', {99: 'pending'});
+    durable.set('migrationReceipts:10:21:following:2:99', 'pending');
+    durable.set('migrationReceipts:10:20:blacklist:2:99', 'pending');
     const newer = await migration('follow', send, {
         version: 3,
         checkpoint: {kind: 'migration-v1', sourceUserId: 10, destinationUserId: 20, sourceVersion: 3, receipts: {}},
@@ -183,7 +199,8 @@ for (const response of [ok({}), ok({result: false}), ok({r: 0, error: 'rejected'
         const task = await migration('follow', async () => response);
         await assert.rejects(() => task.run());
         assert.equal(task.completion, 0);
-        assert(Object.values([...durable.values()][0]).every(value => value === 'pending'));
+        assert.equal(durable.size, 1);
+        assert([...durable.values()].every(value => value === 'pending'));
     });
 }
 await check('journal persistence failure sends no write', async () => {
@@ -247,5 +264,72 @@ await check('interest migration supports podcast listened and subscribed rows vi
     assert.equal(calls.length, 2);
     assert.equal(calls[0].url, 'https://www.douban.com/j/ilmen/thing/36692767/interest');
     assert.equal(calls[1].url, 'https://www.douban.com/j/ilmen/thing/36729578/interest');
+    assert.equal(durable.get('migrationReceipts:10:20:interest:2:podcast:36692767'), 'confirmed');
+    assert.equal(durable.get('migrationReceipts:10:20:interest:2:podcast:36729578'), 'confirmed');
+});
+await check('legacy map-shaped journals remain compatible for confirmed skip, pending block, and corruption checks', async () => {
+    durable.set('migrationReceipts:10:20:following:2', {99: 'confirmed'});
+    const skipped = await migration('follow', async () => { throw new Error('legacy confirmed must skip replay'); });
+    await skipped.run();
+    assert.equal(skipped.completion, 1);
+
+    durable.clear();
+    durable.set('migrationReceipts:10:20:following:2', {99: 'pending'});
+    const blockedSame = await migration('follow', async () => { throw new Error('legacy pending must block'); });
+    await assert.rejects(() => blockedSame.run(), /尚未确认/);
+    const blockedNewer = await migration('follow', async () => { throw new Error('legacy pending must block newer'); }, {
+        version: 3,
+        checkpoint: {kind: 'migration-v1', sourceUserId: 10, destinationUserId: 20, sourceVersion: 3, receipts: {}},
+    });
+    await assert.rejects(() => blockedNewer.run(), /尚未确认/);
+
+    durable.clear();
+    durable.set('migrationReceipts:10:20:following:2', {99: 'bogus'});
+    const corruptLegacy = await migration('follow', async () => ok({result: true}));
+    await assert.rejects(() => corruptLegacy.run(), /回执损坏/);
+
+    durable.clear();
+    durable.set('migrationReceipts:10:20:following:2:99', 'bogus');
+    const corruptPerItem = await migration('follow', async () => ok({result: true}));
+    await assert.rejects(() => corruptPerItem.run(), /回执损坏/);
+});
+await check('writeOnce uses constant-size local storage payloads and zero per-item session writes', async () => {
+    const Type = modules.get(resolve(root, 'tasks/migrate/follow.js')).namespace.default;
+    const count = 40;
+    versions.set('following', 2);
+    tableRows.set('following', Array.from({length: count}, (_, i) => ({id: i + 1, version: 2, user: {id: 1000 + i}})));
+    const task = new Type();
+    task.init(async () => ok({r: 0, result: true}), logger, 79, clone(session), db, {id: 20}, false);
+    task.checkpoint = {kind: 'migration-v1', sourceUserId: 10, destinationUserId: 20, sourceVersion: 2, receipts: {}};
+    let saveCheckpointCalls = 0;
+    task.saveCheckpoint = async () => {
+        saveCheckpointCalls++;
+        await chrome.storage.session.set({serviceState: task.toJSON()});
+    };
+    await task.run();
+    assert.equal(task.completion, count);
+    assert.equal(saveCheckpointCalls, 0, 'writeOnce must not trigger per-item saveCheckpoint calls');
+    assert.equal(sessionSetCalls, 0, 'writeOnce must not trigger per-item chrome.storage.session.set calls');
+    assert.equal(localSetPayloads.length, count * 2);
+    const payloadSizes = localSetPayloads.map(payload => Buffer.byteLength(JSON.stringify(payload), 'utf8'));
+    assert(localSetPayloads.every(payload => Object.keys(payload).length === 1), 'each local.set must write a single receipt key');
+    assert(Math.max(...payloadSizes) <= 100, `expected constant-size local payload, got max ${Math.max(...payloadSizes)} bytes`);
+    assert.deepEqual(JSON.parse(JSON.stringify(task.toJSON().checkpoint.receipts)), {});
+});
+await check('confirm persistence failure reverts in-memory receipt to pending and leaves local pending', async () => {
+    let sent = 0;
+    const task = await migration('follow', async () => {
+        sent++;
+        failJournal = true;
+        return ok({r: 0, result: true});
+    });
+    await assert.rejects(() => task.run(), /journal unavailable/);
+    assert.equal(sent, 1);
+    assert.equal(task._receipts['99'], 'pending');
+    assert.equal(durable.get('migrationReceipts:10:20:following:2:99'), 'pending');
+    failJournal = false;
+    const retry = await migration('follow', async () => { sent++; return ok({r: 0, result: true}); });
+    await assert.rejects(() => retry.run(), /尚未确认/);
+    assert.equal(sent, 1);
 });
 console.log(`migration regression: ${cases} cases passed; no live writes`);
