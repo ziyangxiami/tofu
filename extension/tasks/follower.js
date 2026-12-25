@@ -2,6 +2,7 @@
 import Task from '../services/Task.js';
 import TaskError from '../services/TaskError.js';
 import {numericId, validatePage, htmlPageCount, pageStep} from './_validation.js';
+import {bulkPutPage} from './_batch.js';
 
 const API_PAGE_SIZE = 50;
 const WEB_PAGE_SIZE = 20;
@@ -28,17 +29,18 @@ export default class Follower extends Task {
             let json = await response.json();
             total = this.total = validatePage(json, 'users', start);
             const step = pageStep(json, start, API_PAGE_SIZE, total);
+            const rows = [];
             for (let user of json.users) {
                 const userId = numericId(user?.id, '用户');
                 if (seenIds.has(userId)) continue;
                 seenIds.add(userId);
-                let row = {
+                rows.push({
                     version: this.jobId,
                     user: user,
-                };
-                await this.storage.follower.put(row);
-                this.step();
+                });
             }
+            await bulkPutPage(this.storage, this.storage.follower, rows);
+            for (let i = 0; i < rows.length; i++) this.step();
             start += step;
         }
     }
@@ -56,6 +58,7 @@ export default class Follower extends Task {
                 throw new TaskError('无法识别被关注列表，请确认登录状态或页面是否需要验证');
             }
             totalPage = htmlPageCount(html, i + 1);
+            const rows = [];
             for (let li of html.querySelectorAll('.user-list>li')) {
                 let idText = li.id ? li.id.substr(1) : '';
                 let avatar = li.querySelector('.face');
@@ -74,7 +77,7 @@ export default class Follower extends Task {
                 let uidMatch = userLink.match(/\/people\/([^\/]+)/);
                 let uid = uidMatch ? uidMatch[1] : '';
 
-                let row = {
+                rows.push({
                     version: this.jobId,
                     user: {
                         avatar: avatarSrc,
@@ -87,10 +90,10 @@ export default class Follower extends Task {
                         followers_count: followers,
                         following_count: following,
                     }
-                };
-                await this.storage.follower.put(row);
-                this.step();
+                });
             }
+            await bulkPutPage(this.storage, this.storage.follower, rows);
+            for (let k = 0; k < rows.length; k++) this.step();
         }
     }
 
@@ -111,6 +114,7 @@ export default class Follower extends Task {
                 throw new TaskError('无法识别被关注列表，请确认页面是否需要验证');
             }
             totalPage = htmlPageCount(html, i + 1);
+            const rows = [];
             for (let anchor of html.querySelectorAll('.obu .nbg')) {
                 let avatar = anchor.querySelector('img');
                 let avatarSrc = avatar ? (avatar.getAttribute('src') || '') : '';
@@ -121,7 +125,7 @@ export default class Follower extends Task {
                 let uidMatch = userLink.match(/\/people\/([^\/]+)/);
                 let uid = uidMatch ? uidMatch[1] : '';
 
-                let row = {
+                rows.push({
                     version: this.jobId,
                     user: {
                         avatar: avatarSrc,
@@ -131,10 +135,10 @@ export default class Follower extends Task {
                         uri: 'douban://douban.com/user/' + (idText || uid),
                         url: userLink,
                     }
-                };
-                await this.storage.follower.put(row);
-                this.step();
+                });
             }
+            await bulkPutPage(this.storage, this.storage.follower, rows);
+            for (let k = 0; k < rows.length; k++) this.step();
         }
     }
 

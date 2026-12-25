@@ -2,6 +2,7 @@
 import Task from '../services/Task.js';
 import TaskError from '../services/TaskError.js';
 import {htmlPageCount} from './_validation.js';
+import {bulkPutPage} from './_batch.js';
 
 const URL_BLACKLIST = 'https://www.douban.com/contacts/blacklist?start={start}';
 const URL_USER_INFO = 'https://m.douban.com/rexxar/api/v2/user/{uid}?ck={ck}&for_mobile=1';
@@ -29,6 +30,7 @@ export default class Blacklist extends Task {
                 throw new TaskError('无法识别黑名单列表，请确认登录状态或页面是否需要验证');
             }
             this.total = totalPage = htmlPageCount(html, i + 1);
+            const rows = [];
             for (let dl of html.querySelectorAll('.obss.namel>dl')) {
                 let avatar = dl.querySelector('.imgg');
                 let avatarSrc = avatar ? (avatar.getAttribute('src') || '') : '';
@@ -53,7 +55,7 @@ export default class Blacklist extends Task {
                         idText = json.id;
                     }
                 }
-                let row = {
+                rows.push({
                     version: this.jobId,
                     user: {
                         avatar: avatarSrc,
@@ -63,9 +65,9 @@ export default class Blacklist extends Task {
                         uri: idText ? ('douban://douban.com/user/' + idText) : '',
                         url: userLink,
                     }
-                };
-                await this.storage.blacklist.put(row);
+                });
             }
+            await bulkPutPage(this.storage, this.storage.blacklist, rows);
             this.step();
         }
         await this.storage.table('version').put({table: 'blacklist', version: this.jobId, updated: Date.now()});

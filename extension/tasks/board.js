@@ -2,6 +2,7 @@
 import Task from '../services/Task.js';
 import TaskError from '../services/TaskError.js';
 import {htmlPageCount, assertNotChallengePage} from './_validation.js';
+import {bulkAddIgnoreExisting} from './_batch.js';
 
 
 const PAGE_SIZE = 20;
@@ -44,6 +45,7 @@ export default class Board extends Task {
                 throw new TaskError('留言板分页未返回留言，已保留旧备份');
             }
 
+            const rows = [];
             for (let li of items) {
                 let messageId = parseInt(li.dataset?.cid || li.getAttribute('data-cid'));
                 if (!Number.isSafeInteger(messageId) || messageId <= 0) {
@@ -73,7 +75,7 @@ export default class Board extends Task {
                 let authorAnchor = li.querySelector('a');
                 let authorName = authorAnchor ? (authorAnchor.textContent || authorAnchor.text || '').trim() : '';
                 let authorUrl = authorAnchor ? (authorAnchor.getAttribute('href') || '') : '';
-                let row = {
+                rows.push({
                     id: messageId,
                     sender: {
                         avatar: avatarSrc,
@@ -83,13 +85,9 @@ export default class Board extends Task {
                     created: Date.now(),
                     message: this.getMessage(li),
                     sendTime: sendTime
-                };
-                try {
-                    await this.storage.board.add(row);
-                } catch (e) {
-                    if (e.name !== 'ConstraintError') throw e;
-                }
+                });
             }
+            await bulkAddIgnoreExisting(this.storage, this.storage.board, rows, {keyField: 'id'});
             this.step();
         }
         await this.storage.table('version').put({ table: 'board', version: version, lastId: maxMessageId, updated: Date.now() });

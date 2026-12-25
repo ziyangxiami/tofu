@@ -85,6 +85,9 @@ export default class Service extends EventTarget {
         this._debug = false;
         this._requestInterval = 1000;
         this._adaptivePacing = true;
+        this._progressBroadcastDelay = 200;
+        this._progressTimer = null;
+        this._pendingProgressEvent = null;
         if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onConnect) {
             chrome.runtime.onConnect.addListener(port => this.onConnect(port));
         } else if (typeof browser !== 'undefined' && browser.runtime && browser.runtime.onConnect) {
@@ -262,28 +265,57 @@ export default class Service extends EventTarget {
         port.onDisconnect.addListener(port => this.onDisconnect(port));
     }
 
+    _serializeEvent(event) {
+        let message = { type: event.type };
+        // Serialize necessary event properties to send to UI
+        for (let key in event) {
+            if (typeof event[key] !== 'function' && key !== 'detail') {
+                message[key] = event[key];
+            }
+        }
+        if (event.detail !== undefined) {
+            // Safely copy detail object
+            try {
+                message.detail = JSON.parse(JSON.stringify(event.detail));
+            } catch(e) { message.detail = event.detail; }
+        }
+        return message;
+    }
+
+    flushProgressBroadcast() {
+        if (this._progressTimer !== null) {
+            clearTimeout(this._progressTimer);
+            this._progressTimer = null;
+        }
+        const pending = this._pendingProgressEvent;
+        this._pendingProgressEvent = null;
+        if (pending && this._ports && this._ports.size > 0) {
+            this.broadcast(this._serializeEvent(pending));
+        }
+    }
+
     /**
      * Override dispatchEvent to broadcast events to UI ports in MV3
      */
     dispatchEvent(event) {
         let ret = super.dispatchEvent(event);
-        if (event && event.type) {
-            let message = { type: event.type };
-            // Serialize necessary event properties to send to UI
-            for (let key in event) {
-                if (typeof event[key] !== 'function' && key !== 'detail') {
-                    message[key] = event[key];
-                }
-            }
-            if (event.detail !== undefined) {
-                // Safely copy detail object
-                try {
-                    message.detail = JSON.parse(JSON.stringify(event.detail));
-                } catch(e) { message.detail = event.detail; }
-            }
-            // For custom objects like task, serialize what we need or just broadcast state
-            this.broadcast(message);
+        if (!event || !event.type || !this._ports || this._ports.size === 0) {
+            return ret;
         }
+        if (event.type === 'progress') {
+            this._pendingProgressEvent = event;
+            if (this._progressTimer === null) {
+                this._progressTimer = setTimeout(() => {
+                    this.flushProgressBroadcast();
+                }, this._progressBroadcastDelay);
+            }
+            return ret;
+        }
+        if (event.type === 'statechange') {
+            this.flushProgressBroadcast();
+        }
+        // For custom objects like task, serialize what we need or just broadcast state
+        this.broadcast(this._serializeEvent(event));
         return ret;
     }
 
@@ -293,6 +325,11 @@ export default class Service extends EventTarget {
      */
     onDisconnect(port) {
         this._ports.delete(this.getPortName(port));
+        if (this._ports.size === 0 && this._progressTimer !== null) {
+            clearTimeout(this._progressTimer);
+            this._progressTimer = null;
+            this._pendingProgressEvent = null;
+        }
     }
 
     /**
@@ -392,6 +429,34 @@ export default class Service extends EventTarget {
         });
     }
 
+    static slimCheckpoint(checkpoint) {
+        return checkpoint && typeof checkpoint === 'object' && checkpoint.kind
+            ? {kind: checkpoint.kind}
+            : null;
+    }
+
+    static snapshotLastJob(job) {
+        if (!job) return null;
+        const raw = typeof job.toJSON === 'function' ? job.toJSON() : {...job};
+        const copy = {...raw};
+        delete copy._session;
+        if (Array.isArray(copy.tasks)) {
+            copy.tasks = copy.tasks.map(task => {
+                if (!task || typeof task !== 'object') return task;
+                const taskCopy = {...task};
+                delete taskCopy.session;
+                delete taskCopy.targetUser;
+                return taskCopy;
+            });
+        }
+        if (copy._currentTask && typeof copy._currentTask === 'object') {
+            copy._currentTask = {...copy._currentTask};
+            delete copy._currentTask.session;
+            delete copy._currentTask.targetUser;
+        }
+        return copy;
+    }
+
     static sanitizeJob(job) {
         if (!job) return null;
         if (typeof job.toPublicJSON === 'function') return job.toPublicJSON();
@@ -403,9 +468,11 @@ export default class Service extends EventTarget {
         }
         if (Array.isArray(copy.tasks)) {
             copy.tasks = copy.tasks.map(task => {
+                if (!task || typeof task !== 'object') return task;
                 const taskCopy = {...task};
                 delete taskCopy.session;
                 delete taskCopy.targetUser;
+                taskCopy.checkpoint = Service.slimCheckpoint(taskCopy.checkpoint);
                 return taskCopy;
             });
         }
@@ -413,6 +480,9 @@ export default class Service extends EventTarget {
             copy._currentTask = {...copy._currentTask};
             delete copy._currentTask.session;
             delete copy._currentTask.targetUser;
+            if ('checkpoint' in copy._currentTask) {
+                copy._currentTask.checkpoint = Service.slimCheckpoint(copy._currentTask.checkpoint);
+            }
         }
         return copy;
     }
@@ -532,6 +602,7 @@ export default class Service extends EventTarget {
         this._currentJob = null;
         await this.saveState();
         this.dispatchEvent(new Event('progress'));
+        this.flushProgressBroadcast();
         return true;
     }
 
@@ -840,7 +911,7 @@ export default class Service extends EventTarget {
                         }
                         const ownerUserId = activeJob._session?.userId;
                         service._lastJob = {
-                            ...activeJob.toPublicJSON(),
+                            ...Service.snapshotLastJob(activeJob),
                             _session: ownerUserId ? {userId: ownerUserId} : null,
                             finishedAt: Date.now(),
                         };
@@ -849,6 +920,9 @@ export default class Service extends EventTarget {
                             // A drained queue is a completed backup, not an indefinitely
                             // running service waiting for another copy of the same job.
                             await service.stop();
+                        } else {
+                            service.dispatchEvent(new Event('progress'));
+                            service.flushProgressBroadcast();
                         }
                     }
                 } catch (e) {
@@ -1001,13 +1075,14 @@ export default class Service extends EventTarget {
 
                     while (true) {
                         // 仅向已验证的豆瓣域名请求携带 credentials，非豆瓣域名（如 doubanio、cloudinary）一律省略凭证；
-                        // 强制手动处理重定向，确保每一跳 Location 都经过 HTTPS 与域名白名单校验。
+                        // 默认保持 redirect: 'follow'（避免 Chrome MV3 中 redirect: 'manual' 把正常豆瓣 301/302 变为 opaqueredirect），
+                        // 并在响应返回后强制校验最终 response.url（若显式使用 manual 或收到未跟随的 3xx 则逐跳校验 Location）。
                         let fetchInit = Object.assign(
                             {},
                             currentInit,
                             {
                                 credentials: currentIncludeCredentials ? (currentInit?.credentials ?? 'include') : 'omit',
-                                redirect: currentInit?.redirect === 'error' ? 'error' : 'manual',
+                                redirect: currentInit?.redirect ?? 'follow',
                             }
                         );
 
@@ -1054,6 +1129,9 @@ export default class Service extends EventTarget {
                             continue;
                         }
 
+                        if (response?.redirected && !(typeof response?.url === 'string' && response.url)) {
+                            throw taskError('网络请求重定向目标无法验证，已阻止请求');
+                        }
                         if (typeof response?.url === 'string' && response.url) {
                             const finalTarget = validateFetchTarget(response.url);
                             if (finalTarget.includeCredentials) {

@@ -10,7 +10,7 @@ const ACCOUNT_TEMPLATE = `\
 <article class="media box account">
   <figure class="media-left">
     <p class="image is-64x64 avatar">
-      <img src="">
+      <img src="" alt="">
     </p>
   </figure>
   <div class="media-content">

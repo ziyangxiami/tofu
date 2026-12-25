@@ -2,6 +2,7 @@
 import Task from '../services/Task.js';
 import TaskError from '../services/TaskError.js';
 import {numericId, validatePage, pageStep} from './_validation.js';
+import {bulkPutPage} from './_batch.js';
 
 
 const API_PAGE_SIZE = 50;
@@ -30,17 +31,18 @@ export default class Following extends Task {
             let json = await response.json();
             total = this.total = validatePage(json, 'users', start);
             const step = pageStep(json, start, API_PAGE_SIZE, total);
+            const rows = [];
             for (let user of json.users) {
                 const userId = numericId(user?.id, '用户');
                 if (seenIds.has(userId)) continue;
                 seenIds.add(userId);
-                let row = {
+                rows.push({
                     version: this.jobId,
                     user: user,
-                };
-                await this.storage.following.put(row);
-                this.step();
+                });
             }
+            await bulkPutPage(this.storage, this.storage.following, rows);
+            for (let i = 0; i < rows.length; i++) this.step();
             start += step;
         }
 

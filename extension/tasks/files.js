@@ -7,6 +7,7 @@ import TaskError from '../services/TaskError.js';
 
 
 const UPLOAD_URL = 'https://api.cloudinary.com/v1_1/{cloud}/image/upload';
+const CLOUD_NAME_PATTERN = /^[a-zA-Z0-9_-]+$/;
 const PAGE_SIZE = 100;
 const UPLOAD_CONCURRENCY = 4;
 
@@ -23,6 +24,37 @@ async function readAllRows(table) {
         rows.push(item);
     });
     return rows;
+}
+
+
+function normalizeAllowedImageURL(rawUrl) {
+    if (typeof rawUrl !== 'string') {
+        return null;
+    }
+    const trimmed = rawUrl.trim();
+    if (!trimmed) {
+        return null;
+    }
+    const candidate = /^\/\/[^/]/.test(trimmed) ? `https:${trimmed}` : trimmed;
+    let url;
+    try {
+        url = new URL(candidate);
+    } catch (_) {
+        return null;
+    }
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+        return null;
+    }
+    if (url.username || url.password || url.port) {
+        return null;
+    }
+    if (!/(^|\.)doubanio\.com$/i.test(url.hostname)) {
+        return null;
+    }
+    if (url.protocol === 'http:') {
+        url.protocol = 'https:';
+    }
+    return url.href;
 }
 
 
@@ -43,12 +75,13 @@ function encodeContext(context) {
 
 export default class Files extends Task {
     async addFile(url, tags, meta, path) {
-        if (!url) {
+        const normalizedUrl = normalizeAllowedImageURL(url);
+        if (!normalizedUrl) {
             return;
         }
         try {
             await this.storage.files.add({
-                url: url,
+                url: normalizedUrl,
                 tags: tags,
                 meta: meta,
                 path: path,
@@ -76,10 +109,11 @@ export default class Files extends Task {
 
         const pendingFiles = new Map();
         const queueFile = (url, tags, meta, path) => {
-            if (!url || pendingFiles.has(url)) {
+            const normalizedUrl = normalizeAllowedImageURL(url);
+            if (!normalizedUrl || pendingFiles.has(normalizedUrl)) {
                 return;
             }
-            pendingFiles.set(url, { url, tags, meta, path });
+            pendingFiles.set(normalizedUrl, { url: normalizedUrl, tags, meta, path });
         };
 
         const albumById = new Map();
@@ -213,9 +247,14 @@ export default class Files extends Task {
     async run() {
         let settings = await Settings.load(TASK_FILES_SETTINGS);
         Settings.apply(this, settings);
-        if (!this.cloudName) {
+        const cloudName = typeof this.cloudName === 'string' ? this.cloudName.trim() : '';
+        if (!cloudName) {
             throw new TaskError('请先配置 Cloudinary cloud name 后再同步图片');
         }
+        if (!CLOUD_NAME_PATTERN.test(cloudName)) {
+            throw new TaskError('Cloudinary cloud name 格式无效，仅支持字母、数字、连字符和下划线');
+        }
+        this.cloudName = cloudName;
 
         await this.extractImages();
 
@@ -248,13 +287,14 @@ export default class Files extends Task {
             typeof this.storage.files.where('id')?.above === 'function';
 
         const uploadRow = async row => {
-            if (!row.url) {
+            const normalizedUrl = normalizeAllowedImageURL(row.url);
+            if (!normalizedUrl) {
                 await this.storage.files.update(row.id, { save: { skip: true } });
                 this.step();
                 return;
             }
             let postData = new URLSearchParams();
-            postData.append('file', row.url);
+            postData.append('file', normalizedUrl);
             postData.append('upload_preset', 'douban');
             postData.append('tags', row.tags);
             postData.append('context', encodeContext(row.meta));
@@ -263,6 +303,7 @@ export default class Files extends Task {
             let response = await fetch(uploadURL, {
                 method: 'POST',
                 body: postData,
+                credentials: 'omit',
             }, true);
             if (response.status >= 500) {
                 throw new TaskError('Cloudinary 接口异常');

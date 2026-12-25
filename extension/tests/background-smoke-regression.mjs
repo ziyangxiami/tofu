@@ -10,6 +10,7 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const signal = () => ({listeners: [], addListener(listener) { this.listeners.push(listener); }});
 const errors = [];
 let ruleUpdates = 0;
+let installedRules = [];
 class CustomEvent extends Event {
     constructor(type, options = {}) { super(type); this.detail = options.detail; }
 }
@@ -29,6 +30,7 @@ const chrome = {
             assert(Array.isArray(rule.condition?.requestDomains) && rule.condition.requestDomains.length > 0,
                 `DNR rule ${rule.id} must declare requestDomains`);
         }
+        installedRules = JSON.parse(JSON.stringify(rules.addRules));
         ruleUpdates++;
     }},
 };
@@ -70,4 +72,40 @@ for (const pattern of [
 ]) {
     assert(!pattern.startsWith('http://'), `manifest.json must not contain plaintext HTTP pattern: ${pattern}`);
 }
+assert(manifest.content_scripts[0].matches.includes('https://*.douban.com/*'));
+assert(manifest.host_permissions.includes('https://*.douban.com/*'));
+assert(manifest.host_permissions.includes('https://*.doubanio.com/*'));
+assert(manifest.host_permissions.includes('https://api.cloudinary.com/*'));
+
+const dnrRuleMatches = (rule, url) => {
+    const urlFilter = rule?.condition?.urlFilter;
+    if (!urlFilter) return false;
+    const anchored = urlFilter.startsWith('|');
+    const body = anchored ? urlFilter.slice(1) : urlFilter;
+    const escaped = body.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+    if (!new RegExp((anchored ? '^' : '') + escaped, 'i').test(url)) return false;
+    const domains = rule?.condition?.requestDomains;
+    if (Array.isArray(domains) && domains.length > 0) {
+        const host = new URL(url).hostname.toLowerCase();
+        return domains.some(d => host === d || host.endsWith('.' + d));
+    }
+    return true;
+};
+assert(installedRules.length >= 7);
+for (const disallowedUrl of [
+    'http://www.douban.com/photos/album/12345/',
+    'http://m.douban.com/rexxar/api/v2/user/123/reviews?start=0',
+    'http://m.douban.com/rexxar/api/v2/status/123',
+    'http://m.douban.com/rexxar/api/v2/status/user_timeline/123',
+    'http://m.douban.com/rexxar/api/v2/user/123/interests?start=0',
+    'http://m.douban.com/rexxar/api/v2/user/123/owned_doulists?start=0',
+    'http://img1.doubanio.com/view/photo/l/public/p1.jpg',
+    'https://evil.com/?q=https://m.douban.com/rexxar/api/v2/status/123',
+]) {
+    const matched = installedRules.filter(r => dnrRuleMatches(r, disallowedUrl));
+    assert.equal(matched.length, 0, `DNR rules must not match disallowed URL: ${disallowedUrl}`);
+}
+assert(installedRules.some(r => r.id === 101 && dnrRuleMatches(r, 'https://m.douban.com/rexxar/api/v2/user/123/reviews?start=0')));
+assert(installedRules.some(r => r.id === 105 && dnrRuleMatches(r, 'https://www.douban.com/photos/album/12345/')));
+assert(installedRules.some(r => r.id === 106 && dnrRuleMatches(r, 'https://img1.doubanio.com/view/photo/l/public/p1.jpg')));
 console.log(`background smoke: ${modules.size} real modules initialized; install rules and UI RPC passed`);
