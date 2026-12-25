@@ -1104,4 +1104,201 @@ await check('diagnostics: note.api event is registered and persists only allowed
     assert.equal(entry.cookie, undefined);
     assert.equal(entry.body, undefined);
 });
+
+await check('security: Photo never fetches plaintext album URL or unanchored cross-origin photoHref', async () => {
+    const parser = await load('services/html_parser.js');
+    const parse = parser.namespace.default;
+    const fetched = [];
+    const {task, db} = await setup('photo', async url => {
+        fetched.push(url);
+        if (url.includes('/rexxar/')) {
+            return json({
+                total: 1,
+                photo_albums: [{
+                    id: '101',
+                    title: 'Private Album',
+                    privacy: 'private',
+                    photos_count: 1,
+                    url: 'http://www.douban.com/photos/album/101/',
+                }],
+            });
+        }
+        if (url.startsWith('https://www.douban.com/photos/album/101/')) {
+            return html(`
+                <a class="photolst_photo" href="https://example.invalid/?https://www.douban.com/photos/photo/202/" title="evil"><img src="https://img1.doubanio.com/m/1.jpg"></a>
+                <a class="photolst_photo" href="https://www.douban.com/photos/photo/203/" title="good"><img src="https://img1.doubanio.com/m/2.jpg"></a>
+            `);
+        }
+        if (url === 'https://www.douban.com/photos/photo/203/') {
+            return html('<div class="mainphoto"><img src="https://img1.doubanio.com/l/2.jpg"></div>');
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+    });
+    task.parseHTML = parse;
+    await task.run();
+    assert(!fetched.some(u => u.startsWith('http://')), 'plaintext album URL must never reach fetch');
+    assert(!fetched.some(u => u.includes('example.invalid')), 'unanchored cross-origin photoHref must never reach fetch');
+    assert(fetched.some(u => u.startsWith('https://www.douban.com/photos/album/101/')));
+    assert(fetched.includes('https://www.douban.com/photos/photo/203/'));
+    assert.equal(await db.photo.get(202), undefined);
+    assert.equal((await db.photo.get(203)).photo.raw, 'https://img1.doubanio.com/l/2.jpg');
+
+    const directCalls = [];
+    const direct = await setup('photo', async url => { directCalls.push(url); return html(''); });
+    await assert.rejects(() => direct.task.fetchPhotoDetail('http://www.douban.com/photos/photo/202/'), err => err.name === 'TaskError');
+    await assert.rejects(() => direct.task.fetchPhotoDetail('https://example.invalid/photos/photo/202/'), err => err.name === 'TaskError');
+    assert.equal(directCalls.length, 0);
+});
+
+await check('security: Note rejects cross-origin note.url, skips untrusted scraped href, and rejects cross-origin pagination', async () => {
+    const parser = await load('services/html_parser.js');
+    const parse = parser.namespace.default;
+    const directCalls = [];
+    const direct = await setup('note', async url => { directCalls.push(url); return html(''); });
+    await assert.rejects(() => direct.task.fetchNote('https://example.invalid/note/304/'), err => err.name === 'TaskError');
+    await assert.rejects(() => direct.task.fetchNote('http://www.douban.com/note/304/'), err => err.name === 'TaskError');
+    assert.equal(directCalls.length, 0);
+
+    const webCalls = [];
+    const web = await setup('note', async url => {
+        webCalls.push(url);
+        if (url === 'https://www.douban.com/people/alice/notes') {
+            return html(`
+                <div class="note-list">
+                    <div class="note-container"><div class="note-title"><a href="https://example.invalid/note/304/">Evil</a></div></div>
+                    <div class="note-container"><div class="note-title"><a href="https://www.douban.com/note/305/">Good</a></div></div>
+                </div>
+                <div class="paginator"><span class="next"><a href="https://example.invalid/notes-page-2">后页</a></span></div>
+            `);
+        }
+        if (url === 'https://www.douban.com/note/305/') {
+            return html('<div id="link-report"><div class="note">Safe body</div></div>');
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+    }, storage(), {id: 1, uid: 'alice'});
+    web.task.parseHTML = parse;
+    await assert.rejects(() => web.task.crawlWebNotes(2, new Set(), {fullCrawl: true}), err => err.name === 'TaskError');
+    assert(!webCalls.some(u => u.includes('example.invalid')), 'cross-origin note href or pagination must never reach fetch');
+});
+
+await check('security: Annotation rejects cross-origin item URLs and pagination in crawlWebpage and supplementWebTopicAnnotations', async () => {
+    const parser = await load('services/html_parser.js');
+    const parse = parser.namespace.default;
+    const directCalls = [];
+    const direct = await setup('annotation', async url => { directCalls.push(url); return html(''); });
+    await assert.rejects(() => direct.task.fetchAnnotation('https://example.invalid/annotation/404/'), err => err.name === 'TaskError');
+    await assert.rejects(() => direct.task.fetchWebAnnotation('http://book.douban.com/annotation/404/'), err => err.name === 'TaskError');
+    assert.equal(directCalls.length, 0);
+
+    const crawlCalls = [];
+    const crawl = await setup('annotation', async url => {
+        crawlCalls.push(url);
+        return html(`
+            <div class="annotations-item">
+                <div class="annotations-context"><h3><a href="https://book.douban.com/subject/1/annotation/1/">Book</a></h3></div>
+                <ul class="rnotes">
+                    <li class="item"><h5><a href="https://example.invalid/annotation/404/">Evil</a></h5></li>
+                </ul>
+            </div>
+            <div class="paginator"><span class="next"><a href="https://example.invalid/ann-page-2">后页</a></span></div>
+        `);
+    }, storage(), {id: 1, uid: 'alice'});
+    crawl.task.parseHTML = parse;
+    crawl.task.checkpoint = {kind: 'annotation-web', nextURL: 'https://book.douban.com/people/alice/annotation/', visited: [], saved: 0, pages: 0};
+    await assert.rejects(() => crawl.task.crawlWebpage(2), err => err.name === 'TaskError');
+    assert(!crawlCalls.some(u => u.includes('example.invalid')));
+
+    const suppCalls = [];
+    const supp = await setup('annotation', async url => {
+        suppCalls.push(url);
+        if (url === 'https://book.douban.com/people/alice/annotation/') {
+            return html(`
+                <div class="annotations-item">
+                    <div class="annotations-context"><h3><a href="https://book.douban.com/subject/1/annotation/1/">Book</a></h3></div>
+                    <ul class="rnotes">
+                        <li class="item"><h5><a href="https://example.invalid/topic/405/">Evil Topic</a></h5></li>
+                        <li class="item"><h5><a href="https://www.douban.com/topic/406/">Good Topic</a></h5></li>
+                    </ul>
+                </div>
+                <div class="paginator"><span class="next"><a href="https://example.invalid/supp-page-2">后页</a></span></div>
+            `);
+        }
+        if (url.includes('/group/topic/406')) {
+            return json({id: '406', title: 'Good Topic', content: '<p>Topic body</p>'});
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+    }, storage(), {id: 1, uid: 'alice'});
+    supp.task.parseHTML = parse;
+    await assert.rejects(() => supp.task.supplementWebTopicAnnotations(2, new Set()), err => err.name === 'TaskError');
+    assert(!suppCalls.some(u => u.includes('example.invalid')));
+});
+
+await check('security: Doulist and Review reject cross-origin or plaintext API URLs before fetch', async () => {
+    const doulistCalls = [];
+    const dl = await setup('doulist', async url => {
+        doulistCalls.push(url);
+        if (url.includes('/owned_doulists')) {
+            return json({total: 1, doulists: [{id: '505', title: 'Evil', url: 'https://example.invalid/doulist/505/'}]});
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+    });
+    await assert.rejects(() => dl.task.run(), err => err.name === 'TaskError');
+    assert(!doulistCalls.some(u => u.includes('example.invalid')));
+
+    const reviewCalls = [];
+    const rev = await setup('review', async url => {
+        reviewCalls.push(url);
+        if (url.includes('/rexxar/')) {
+            return json({total: 1, reviews: [{id: '606', title: 'Evil', url: 'https://example.invalid/review/606/'}]});
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+    });
+    await assert.rejects(() => rev.task.run(), err => err.name === 'TaskError');
+    assert(!reviewCalls.some(u => u.includes('example.invalid')));
+});
+
+await check('security: Interest rejects cross-origin pagination in podcast web crawlers before fetch', async () => {
+    const parser = await load('services/html_parser.js');
+    const parse = parser.namespace.default;
+    const doneCalls = [];
+    const doneTask = await setup('interest', async url => {
+        doneCalls.push(url);
+        return html(`
+            <div class="podcast-list"></div>
+            <div class="paginator"><span class="next"><a href="https://example.invalid/podcasts-done-2">后页</a></span></div>
+        `);
+    }, storage(), {id: 1, uid: 'alice'});
+    doneTask.task.parseHTML = parse;
+    await assert.rejects(() => doneTask.task.crawlPodcastDoneWeb(1, async () => {}), err => err.name === 'TaskError');
+    assert(!doneCalls.some(u => u.includes('example.invalid')));
+
+    const subCalls = [];
+    const subTask = await setup('interest', async url => {
+        subCalls.push(url);
+        return html(`
+            <div class="podcast-list"></div>
+            <div class="paginator"><span class="next"><a href="https://example.invalid/podcasts-sub-2">后页</a></span></div>
+        `);
+    }, storage(), {id: 1, uid: 'alice'});
+    subTask.task.parseHTML = parse;
+    await assert.rejects(() => subTask.task.crawlPodcastSubscriptions(new Map(), new Map()), err => err.name === 'TaskError');
+    assert(!subCalls.some(u => u.includes('example.invalid')));
+});
+
+await check('security: assertNotChallengePage fails closed on http: and malformed responseUrl values', async () => {
+    const validation = await load('tasks/_validation.js');
+    if (validation.status !== 'evaluated') await validation.evaluate();
+    const {assertNotChallengePage} = validation.namespace;
+    assert.throws(
+        () => assertNotChallengePage(null, 'test', 'http://www.douban.com/photos/album/101/'),
+        err => err.name === 'TaskError' && err.httpStatus === 401
+    );
+    assert.throws(
+        () => assertNotChallengePage(null, 'test', 'not-a-valid-url'),
+        err => err.name === 'TaskError' && err.httpStatus === 401
+    );
+    assert.doesNotThrow(
+        () => assertNotChallengePage(null, 'test', 'https://www.douban.com/photos/album/101/')
+    );
+});
 console.log(`task audit regression: ${checks} passed`);

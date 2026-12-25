@@ -2,7 +2,7 @@
 import Task from '../services/Task.js';
 import TaskError from '../services/TaskError.js';
 import {recordDiagnostic} from '../services/diagnostics.js';
-import {pageStep, htmlPageCount, assertNotChallengePage} from './_validation.js';
+import {pageStep, htmlPageCount, assertNotChallengePage, DOUBAN_ALLOWED_HOSTS, validateHttpsUrl} from './_validation.js';
 
 
 const PAGE_SIZE = 50;
@@ -148,9 +148,15 @@ export default class Doulist extends Task {
                     let doulistTotalPage = 1;
                     let doulistSavedItems = 0;
                     let doulistInvalidItems = 0;
+                    const doulistBaseUrl = validateHttpsUrl(doulist.url, {
+                        allowedHosts: DOUBAN_ALLOWED_HOSTS,
+                        label: '豆列页面地址',
+                    });
                     for (let i = 0; i < doulistTotalPage; i ++) {
                         let fetch = await this.fetch
-                        let response = await fetch(doulist.url + '?start=' + i * DOULIST_PAGE_SIZE);
+                        let pageURL = new URL(doulistBaseUrl.href);
+                        pageURL.searchParams.set('start', String(i * DOULIST_PAGE_SIZE));
+                        let response = await fetch(pageURL.toString());
                         if (response.status != 200) {
                             throw new TaskError('豆瓣服务器返回错误');
                         }

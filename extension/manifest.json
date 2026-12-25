@@ -36,7 +36,6 @@
         "type": "module"
     },
     "host_permissions": [
-        "http://*.douban.com/*",
         "https://*.douban.com/*",
         "https://*.doubanio.com/*",
         "https://api.cloudinary.com/*"

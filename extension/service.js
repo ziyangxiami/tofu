@@ -28,6 +28,7 @@ import MigrateInterest from './tasks/migrate/interest.js';
 import MigrateNote from './tasks/migrate/note.js';
 import MigrateReview from './tasks/migrate/review.js';
 import {validId} from './tasks/migrate/MigrationTask.js';
+import {validateFetchTarget} from './tasks/_validation.js';
 
 const RPC_METHODS = new Set(['ping', 'start', 'stop', 'createJob', 'previewMigration', 'loadSettings', 'retryLastJob', 'cancelCurrentJob']);
 const RPC_PROPERTIES = new Set(['status', 'currentJob', 'displayJob', 'debug', 'requestInterval', 'adaptivePacing', 'queuedJobCount', 'hasUnfinishedJobs', 'canRetryLastJob', 'serviceAction']);
@@ -907,14 +908,15 @@ export default class Service extends EventTarget {
         const cancelError = () => Object.assign(new Error('任务已取消'), {name: 'TaskError'});
 
         let executeFetch = async (resource, init, continuous, retries) => {
+            const {url: targetUrl, includeCredentials} = validateFetchTarget(resource);
             const method = String(init?.method ??
                 (typeof Request !== 'undefined' && Request.prototype.isPrototypeOf(resource) ? resource.method : 'GET'))
                 .toUpperCase();
             // A failed response does not establish whether a write reached the
             // server. Only safe read methods may be retried automatically.
             let attemptsLeft = ['GET', 'HEAD', 'OPTIONS'].includes(method) ? retries : 0;
-            const urlStr = typeof resource === 'string' ? resource : (resource?.url || '');
-            const isWebPage = /^https?:\/\/(?:movie|book|music|www)\.douban\.com\/people\//i.test(urlStr);
+            const urlStr = targetUrl.href;
+            const isWebPage = /^https:\/\/(?:movie|book|music|www)\.douban\.com\/people\//i.test(urlStr);
 
             while (true) {
                 await service.continue();
@@ -970,8 +972,12 @@ export default class Service extends EventTarget {
                     // private bodies or headers. Keep them out of service logs.
                     logger.debug(`Fetching request... (interval: ${interval}ms)`);
 
-                    // 确保所有发给豆瓣的请求携带 credentials，否则会被当作未登录的机器流量拦截
-                    let fetchInit = Object.assign({ credentials: 'include' }, init);
+                    // 仅向已验证的豆瓣域名请求携带 credentials，非豆瓣域名（如 doubanio、cloudinary）一律省略凭证
+                    let fetchInit = Object.assign(
+                        {},
+                        init,
+                        { credentials: includeCredentials ? (init?.credentials ?? 'include') : 'omit' }
+                    );
 
                     // 直接使用传入的 init 参数，不再修改 Header
                     let response = await fetch(resource, fetchInit);
