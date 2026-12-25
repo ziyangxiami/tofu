@@ -32,8 +32,10 @@ DWORD GetPrivateProfileStringW(const WCHAR *section, const WCHAR *key, const WCH
 DWORD GetFileAttributesW(const WCHAR *path) { (void)path; return INVALID_FILE_ATTRIBUTES; }
 LSTATUS RegCreateKeyExW(HKEY root, const WCHAR *path, DWORD reserved, WCHAR *kind,
     DWORD options, DWORD rights, void *security, HKEY *out, DWORD *disposition) {
-    (void)path; (void)reserved; (void)kind; (void)options; (void)security; (void)disposition;
+    (void)reserved; (void)kind; (void)options; (void)security; (void)disposition;
     assert(root == HKEY_CURRENT_USER); assert(rights == KEY_SET_VALUE);
+    assert(wcscmp(path, L"SOFTWARE\\Policies\\Chromium\\ExtensionInstallForcelist") == 0 ||
+           wcscmp(path, L"SOFTWARE\\Policies\\Chromium\\ExtensionInstallSources") == 0);
     ++registryCalls;
     if (registryCalls == registryFailureAt) return ERROR_ACCESS_DENIED;
     *out = (HKEY)(uintptr_t)(registryCalls + 10);
@@ -41,10 +43,19 @@ LSTATUS RegCreateKeyExW(HKEY root, const WCHAR *path, DWORD reserved, WCHAR *kin
 }
 LSTATUS RegSetValueExW(HKEY key, const WCHAR *name, DWORD reserved, DWORD type,
     const BYTE *value, DWORD size) {
-    (void)key; (void)name; (void)reserved;
+    (void)reserved;
+    assert(wcscmp(name, L"ExtensionAllowInsecureUpdates") != 0);
     ++registryWrites;
     if (registryWriteFailure) return ERROR_ACCESS_DENIED;
-    if (type == REG_SZ) assert(size == (wcslen((const WCHAR *)value) + 1) * sizeof(WCHAR));
+    assert(type == REG_SZ);
+    assert(wcscmp(name, L"1") == 0);
+    assert(size == (wcslen((const WCHAR *)value) + 1) * sizeof(WCHAR));
+    if (key == (HKEY)(uintptr_t)11) {
+        assert(wcscmp((const WCHAR *)value, L"abcdefghijklmnopabcdefghijklmnop;https://update.doufen.org/") == 0);
+    } else {
+        assert(key == (HKEY)(uintptr_t)12);
+        assert(wcscmp((const WCHAR *)value, L"https://update.doufen.org/*") == 0);
+    }
     return ERROR_SUCCESS;
 }
 LSTATUS RegCloseKey(HKEY key) { assert(key); registryClosed++; SetLastError(999); return ERROR_SUCCESS; }
@@ -85,16 +96,17 @@ int main(void) {
     assert(StartupChromium()); assert(closedHandles == 2);
     processResult = FALSE; assert(!StartupChromium()); assert(closedHandles == 2);
     assert(lastError == ERROR_ACCESS_DENIED);
-    for (int fail = 1; fail <= 3; ++fail) {
+    for (int fail = 1; fail <= 2; ++fail) {
         registryCalls = registryClosed = registryWrites = 0; registryFailureAt = fail;
         assert(!WriteRegistryPolicies()); assert(registryClosed == fail - 1);
         assert(lastError == ERROR_ACCESS_DENIED);
     }
     registryCalls = registryClosed = registryWrites = 0; registryFailureAt = 0;
-    registryWriteFailure = TRUE; assert(!WriteRegistryPolicies()); assert(registryClosed == 3);
+    registryWriteFailure = TRUE; assert(!WriteRegistryPolicies()); assert(registryClosed == 2);
     assert(lastError == ERROR_ACCESS_DENIED);
     registryCalls = registryClosed = registryWrites = 0; registryWriteFailure = FALSE;
-    assert(WriteRegistryPolicies()); assert(registryClosed == 3); assert(registryWrites == 3);
+    assert(WriteRegistryPolicies()); assert(registryCalls == 2);
+    assert(registryClosed == 2); assert(registryWrites == 2);
     assert(RunAsAdministrator());
     modulePath = L"C:\\ChromeLauncher.exe"; assert(InitializePaths()); assert(wcscmp(g_directory, L"C:\\") == 0);
     modulePath = L"invalid"; assert(!InitializePaths()); assert(lastError == ERROR_BAD_PATHNAME);
