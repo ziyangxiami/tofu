@@ -192,23 +192,40 @@ class SegmentsPanel extends Panel {
         throw new Error('Not implemented');
     }
 
+    setActiveSegment(target) {
+        const $target = target?.jquery ? target : $(target);
+        this.$segmentLinks.attr('aria-pressed', 'false').parent().removeClass('is-active');
+        $target.attr('aria-pressed', 'true').parent().addClass('is-active');
+    }
+
     constructor(container, page, pageSize) {
-        let segments = container.querySelector('.segments.tabs');
-        container = container.querySelector('.sub-container');
+        let panelContainer = container;
+        let segments = panelContainer.querySelector('.segments.tabs');
+        container = panelContainer.querySelector('.sub-container');
         super(container, page, pageSize);
         this.segments = segments;
-        let $segmentLinks = $(this.segments).find('ul>li a');
-        $segmentLinks.attr('tabindex', '0').attr('role', 'button');
-        $segmentLinks.off('keydown').on('keydown', event => {
+        this.segments.setAttribute?.('role', 'group');
+        if (!this.segments.getAttribute?.('aria-label')) {
+            const panelName = panelContainer.getAttribute?.('name');
+            const labelledBy = panelContainer.getAttribute?.('aria-labelledby');
+            const tabLabel = (labelledBy && typeof document !== 'undefined'
+                ? document.getElementById?.(labelledBy)?.textContent?.trim()
+                : null)
+                || (panelName && typeof document !== 'undefined'
+                    ? document.querySelector?.(`.page-tab-link[data-tab="${panelName}"] a`)?.textContent?.trim()
+                    : null);
+            this.segments.setAttribute?.('aria-label', tabLabel ? `${tabLabel}分类筛选` : '分类筛选');
+        }
+        $(this.segments).find('.icon, i').attr('aria-hidden', 'true');
+        this.$segmentLinks = $(this.segments).find('ul>li a');
+        this.$segmentLinks.attr('tabindex', '0').attr('role', 'button');
+        this.$segmentLinks.off('keydown').on('keydown', event => {
             if (['Enter', ' '].includes(event.key)) { event.preventDefault(); event.currentTarget.click(); }
         });
-        $segmentLinks.parent().removeClass('is-active');
-        this.segments.querySelector('ul>li').classList.add('is-active');
-        $segmentLinks.off('click');
-        $segmentLinks.on('click', async event => {
+        this.setActiveSegment(this.segments.querySelector('ul>li a'));
+        this.$segmentLinks.off('click').on('click', async event => {
             let $target = $(event.currentTarget);
-            $segmentLinks.parent().removeClass('is-active');
-            $target.parent().addClass('is-active');
+            this.setActiveSegment($target);
             this.onToggle($target);
             this.page = 1;
             await this.refresh();
