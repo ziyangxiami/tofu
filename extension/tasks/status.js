@@ -278,6 +278,9 @@ export default class Status extends Task {
                     item.id = numericId(status.id, '广播');
                     item.created = Date.now();
                     nextMaxId = statusId;
+                    if (await this.storage.status.get(item.id)) {
+                        continue;
+                    }
                     if (status.text && status.text.length >= 140 && status.text.endsWith('...')) {
                         item.status = await this.fetchStatusFulltext(statusId);
                     }
