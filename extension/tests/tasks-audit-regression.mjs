@@ -357,7 +357,7 @@ for (const status of [401, 403, 429]) {
 await check('files: local storage errors are not swallowed', async () => {
     const {task, db} = await setup('files', async () => { throw new Error('unused'); });
     db.files.add = async () => { throw Object.assign(new Error('full'), {name: 'QuotaExceededError'}); };
-    await assert.rejects(() => task.addFile('https://example.com/a.jpg', [], {}, 'test'), /full/);
+    await assert.rejects(() => task.addFile('https://img1.doubanio.com/a.jpg', [], {}, 'test'), /full/);
 });
 await check('files: extractImages preloads albums, pre-filters <img outside rw tx, deduplicates first-seen, and writes in one rw tx', async () => {
     const db = storage();
