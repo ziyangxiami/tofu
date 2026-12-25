@@ -1,57 +1,97 @@
 'use strict';
 
 /**
- * Export all data from an IndexedDB database
+ * Export all data from an IndexedDB database as a plain object
  * @param {IDBDatabase} idbDatabase - to export from
- * @param {function(Object?, string?)} cb - callback with signature (error, jsonString)
+ * @param {function(Object?, Object?)} cb - callback with signature (error, exportObject)
  */
-export function exportToJsonString(idbDatabase, cb) {
-  const exportObject = {};
-  const objectStoreNamesSet = new Set(idbDatabase.objectStoreNames);
-  const size = objectStoreNamesSet.size;
-  if (size === 0) {
-    cb(null, JSON.stringify(exportObject));
-  } else {
+export function exportToObject(idbDatabase, cb) {
+  let finished = false;
+  const finish = (error, result) => {
+    if (finished) return;
+    finished = true;
+    cb(error, result);
+  };
+  try {
+    const exportObject = {};
+    const objectStoreNamesSet = new Set(idbDatabase.objectStoreNames);
+    const size = objectStoreNamesSet.size;
+    if (size === 0) {
+      finish(null, exportObject);
+      return;
+    }
     const objectStoreNames = Array.from(objectStoreNamesSet);
     const transaction = idbDatabase.transaction(
         objectStoreNames,
         'readonly'
     );
-    transaction.onerror = (event) => cb(event, null);
+    transaction.onerror = (event) => finish(transaction.error || event?.target?.error || event, null);
+    transaction.onabort = (event) => finish(transaction.error || event?.target?.error || new Error('Database export aborted'), null);
 
+    let remaining = objectStoreNames.length;
     objectStoreNames.forEach((storeName) => {
-      const allObjects = [];
-      transaction.objectStore(storeName).openCursor().onsuccess = (event) => {
-        const cursor = event.target.result;
-        if (cursor) {
-          allObjects.push(cursor.value);
-          cursor.continue();
-        } else {
-          exportObject[storeName] = allObjects;
-          if (
-            objectStoreNames.length ===
-            Object.keys(exportObject).length
-          ) {
-            cb(null, JSON.stringify(exportObject));
+      const store = transaction.objectStore(storeName);
+      if (typeof store.getAll === 'function') {
+        store.getAll().onsuccess = (event) => {
+          exportObject[storeName] = event.target.result;
+          remaining--;
+          if (remaining === 0) {
+            finish(null, exportObject);
           }
-        }
-      };
+        };
+      } else {
+        const allObjects = [];
+        store.openCursor().onsuccess = (event) => {
+          const cursor = event.target.result;
+          if (cursor) {
+            allObjects.push(cursor.value);
+            cursor.continue();
+          } else {
+            exportObject[storeName] = allObjects;
+            remaining--;
+            if (remaining === 0) {
+              finish(null, exportObject);
+            }
+          }
+        };
+      }
     });
+  } catch (error) {
+    finish(error, null);
   }
 }
 
 /**
- * Import data from JSON into an IndexedDB database. This does not delete any existing data
+ * Export all data from an IndexedDB database
+ * @param {IDBDatabase} idbDatabase - to export from
+ * @param {function(Object?, string?)} cb - callback with signature (error, jsonString)
+ */
+export function exportToJsonString(idbDatabase, cb) {
+  exportToObject(idbDatabase, (error, exportObject) => {
+    if (error) {
+      cb(error, null);
+      return;
+    }
+    try {
+      cb(null, JSON.stringify(exportObject));
+    } catch (stringifyError) {
+      cb(stringifyError, null);
+    }
+  });
+}
+
+/**
+ * Import data from a plain object into an IndexedDB database. This does not delete any existing data
  *  from the database, so keys could clash.
  *
  * Only object stores that already exist will be imported.
  *
  * @param {IDBDatabase} idbDatabase - to import into
- * @param {string} jsonString - data to import, one key per object store
+ * @param {Object} importObject - data to import, one key per object store
  * @param {function(Object)} cb - callback with signature (error), where error is null on success
  * @return {void}
  */
-export function importFromJsonString(idbDatabase, jsonString, cb) {
+export function importFromObject(idbDatabase, importObject, cb) {
   let transaction;
   let finished = false;
   const finish = (error) => {
@@ -60,7 +100,6 @@ export function importFromJsonString(idbDatabase, jsonString, cb) {
     cb(error);
   };
   try {
-    const importObject = JSON.parse(jsonString);
     if (!importObject || typeof importObject !== 'object' || Array.isArray(importObject)) {
       throw new TypeError('Invalid database backup');
     }
@@ -83,8 +122,9 @@ export function importFromJsonString(idbDatabase, jsonString, cb) {
     transaction.onerror = event => finish(transaction.error || event.target.error || event);
     transaction.onabort = event => finish(transaction.error || event.target.error || new Error('Database import aborted'));
     for (const storeName of objectStoreNames) {
+      const store = transaction.objectStore(storeName);
       for (const row of importObject[storeName]) {
-        transaction.objectStore(storeName).add(row);
+        store.add(row);
       }
     }
   } catch (error) {
@@ -93,6 +133,28 @@ export function importFromJsonString(idbDatabase, jsonString, cb) {
     }
     finish(error);
   }
+}
+
+/**
+ * Import data from JSON into an IndexedDB database. This does not delete any existing data
+ *  from the database, so keys could clash.
+ *
+ * Only object stores that already exist will be imported.
+ *
+ * @param {IDBDatabase} idbDatabase - to import into
+ * @param {string} jsonString - data to import, one key per object store
+ * @param {function(Object)} cb - callback with signature (error), where error is null on success
+ * @return {void}
+ */
+export function importFromJsonString(idbDatabase, jsonString, cb) {
+  let importObject;
+  try {
+    importObject = JSON.parse(jsonString);
+  } catch (error) {
+    cb(error);
+    return;
+  }
+  importFromObject(idbDatabase, importObject, cb);
 }
 
 /**

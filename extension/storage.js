@@ -1,6 +1,6 @@
 'use strict';
 import Dexie from './vendor/dexie.js';
-import { importFromJsonString, exportToJsonString } from './vendor/IDBExportImport.js';
+import { importFromObject, exportToObject } from './vendor/IDBExportImport.js';
 import * as fflate from './vendor/fflate.js';
 
 const DB_NAME = 'tofu';
@@ -270,32 +270,30 @@ export default class Storage {
                     dbFiles.push(database);
                 }
                 let db = new Dexie(database);
-                let dbJson;
+                let data;
                 try {
                     await db.open();
-                    dbJson = await new Promise((resolve, reject) => {
-                        exportToJsonString(db.backendDB(), (error, jsonString) => {
+                    data = await new Promise((resolve, reject) => {
+                        exportToObject(db.backendDB(), (error, exportObject) => {
                             if (error) {
                                 reject(error);
                             } else {
-                                resolve(jsonString);
+                                resolve(exportObject);
                             }
-                        })
+                        });
                     });
                 } finally {
                     db.close();
                 }
                 if (database === DB_NAME) {
-                    const data = JSON.parse(dbJson);
                     // Portable archives need profile metadata and the version
                     // sequence, never login cookies or resumable task sessions.
                     if (Array.isArray(data.account)) data.account = data.account.map(account => {
                         const {cookies, session, _session, ...profile} = account; return profile;
                     });
                     if (Array.isArray(data.job)) data.job = data.job.map(({id, userId, created}) => ({id, userId, created}));
-                    dbJson = JSON.stringify(data);
                 }
-                backupData[database + '.json'] = fflate.strToU8(dbJson);
+                backupData[database + '.json'] = fflate.strToU8(JSON.stringify(data));
                 onProgress(completed ++ / total);
             }
             backupData['database.json'] = fflate.strToU8(JSON.stringify({
@@ -329,26 +327,28 @@ export default class Storage {
         }
         this.constructor.isRestoring = true;
 
-        const unzipFile = function (filename) {
-            return new Promise((resolve, reject) => {
+        const globalDbFilename = `${DB_NAME}.json`;
+
+        try {
+            var successes = [];
+            var failures = [];
+            const unzippedFiles = await new Promise((resolve, reject) => {
                 fflate.unzip(zipBuffer, {
                     filter(file) {
-                        return file.name == filename
+                        return file.name === 'database.json' ||
+                            file.name === globalDbFilename ||
+                            /^tofu\[\d+\]\.json$/.test(file.name);
                     }
                 }, (error, data) => {
                     if (error) {
                         reject(error);
                     } else {
-                        resolve(data[filename]);
+                        resolve(data);
                     }
-                })
+                });
             });
-        };
-
-        try {
-            var successes = [];
-            var failures = [];
-            var unzippedFile = await unzipFile('database.json');
+            var unzippedFile = unzippedFiles['database.json'];
+            delete unzippedFiles['database.json'];
             if (!unzippedFile) throw '压缩包内未找到数据库信息';
 
             let dbMeta = JSON.parse(fflate.strFromU8(unzippedFile));
@@ -360,8 +360,8 @@ export default class Storage {
             const total = dbMeta.local.files.length + 2;
             onProgress(completed ++ / total);
 
-            let globalDbFilename = `${DB_NAME}.json`;
-            unzippedFile = await unzipFile(globalDbFilename);
+            unzippedFile = unzippedFiles[globalDbFilename];
+            delete unzippedFiles[globalDbFilename];
             if (!unzippedFile) throw `压缩包缺失文件："${globalDbFilename}"`;
             let globalDb = JSON.parse(fflate.strFromU8(unzippedFile));
             if (!Array.isArray(globalDb?.account) || (globalDb.job !== undefined && !Array.isArray(globalDb.job))) throw new Error('备份账号目录格式错误');
@@ -383,7 +383,8 @@ export default class Storage {
                     try {
                         if (!Number.isSafeInteger(account?.userId) || account.userId <= 0) throw new Error('备份账号 ID 无效');
                         if (await this.global.account.get({userId: account.userId})) throw new Error('数据库已存在，未覆盖本地内容');
-                        const dbFile = await unzipFile(dbFilename);
+                        const dbFile = Object.prototype.hasOwnProperty.call(unzippedFiles, dbFilename) ? unzippedFiles[dbFilename] : undefined;
+                        delete unzippedFiles[dbFilename];
                         if (!dbFile) throw new Error('数据库文件缺失');
                         const localData = JSON.parse(fflate.strFromU8(dbFile));
                         if (!localData || Array.isArray(localData) || typeof localData !== 'object') throw new Error('数据库内容格式错误');
@@ -405,7 +406,7 @@ export default class Storage {
                         await localDb.open();
                         createdLocalDb = true;
                         await new Promise((resolve, reject) => {
-                            importFromJsonString(localDb.backendDB(), fflate.strFromU8(dbFile), error => error ? reject(error) : resolve());
+                            importFromObject(localDb.backendDB(), localData, error => error ? reject(error) : resolve());
                         });
                         const {cookies, session, _session, ...profile} = account;
                         await this.global.account.put(profile);
