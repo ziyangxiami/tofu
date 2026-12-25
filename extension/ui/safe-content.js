@@ -62,9 +62,13 @@ export default class Content {
     static image(normal, large = normal) {
         const column = document.createElement('div'); column.className = 'column is-one-third';
         const figure = document.createElement('figure'); figure.className = 'image preview is-128x128';
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.dataset.src = Content.url(large);
+        button.setAttribute('aria-label', '查看大图');
         const img = document.createElement('img');
         const src = Content.url(normal); if (src) img.src = src;
-        img.dataset.src = Content.url(large); img.alt = '备份图片'; img.loading = 'lazy';
-        figure.append(img); column.append(figure); return column;
+        img.alt = '备份图片'; img.loading = 'lazy';
+        button.append(img); figure.append(button); column.append(figure); return column;
     }
 }
